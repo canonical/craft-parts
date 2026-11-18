@@ -45,6 +45,11 @@ New features:
   leads out of the project directory, as these may not exist in a managed
   build environment.
 
+Bug fixes:
+
+- When cross-compiling, cut Chisel slices for the target architecture instead
+  of the host architecture.
+
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 
 
