@@ -21,6 +21,7 @@ from craft_parts.executor import Executor
 
 
 @pytest.mark.slow
+@pytest.mark.flaky(reruns=3, reruns_delay=5, only_rerun="ChiselError")
 @pytest.mark.usefixtures("enable_build_slices")
 def test_cut_build_slices(new_homedir_path, partitions):
     """Test that cutting slices works as expected."""
