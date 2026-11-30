@@ -21,8 +21,10 @@ import functools
 import json
 import logging
 import selectors
+import shlex
 import socket
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
@@ -33,7 +35,7 @@ from craft_parts.plugins import Plugin
 from craft_parts.sources.local_source import SourceHandler
 from craft_parts.steps import Step
 from craft_parts.utils import process
-from craft_parts.utils.partition_utils import DEFAULT_PARTITION
+from craft_parts.utils.partition_utils import normalize_partition_names
 
 from . import filesets
 from .filesets import Fileset
@@ -73,8 +75,7 @@ class StepContents:
     def __init__(
         self, *, partitions: list[str] | None = None, stage: bool = False
     ) -> None:
-        if partitions is None or len(partitions) == 0:
-            partitions = [DEFAULT_PARTITION]
+        partitions = normalize_partition_names(partitions)
         if stage:
             self.partitions_contents = {
                 partition: StagePartitionContents() for partition in partitions
@@ -116,7 +117,7 @@ class StepHandler:
         self._env = env
         self._stdout = stdout
         self._stderr = stderr
-        self._partitions = partitions
+        self._partitions = normalize_partition_names(partitions)
 
     def run_builtin(self) -> StepContents:
         """Run the built-in commands for the current step."""
@@ -159,14 +160,14 @@ class StepHandler:
                     errors.PluginPullError(part_name=self._part.name)
                 ) from process_error
 
-        return StepContents()
+        return StepContents(partitions=self._partitions)
 
     def _builtin_overlay(self) -> StepContents:
         """Run the built-in overlay handler (plugin chroot commands)."""
         self._run_overlay_scriptlet(
             "craftctl default", work_dir=Path("/"), scriptlet_name="overlay"
         )
-        return StepContents()
+        return StepContents(partitions=self._partitions)
 
     def _builtin_build(self) -> StepContents:
         # Plugin commands.
@@ -195,7 +196,7 @@ class StepHandler:
                 stderr=process_error.result.stderr,
             ) from process_error
 
-        return StepContents()
+        return StepContents(partitions=self._partitions)
 
     def _builtin_stage(self) -> StepContents:
         stage_fileset = Fileset(
@@ -215,87 +216,49 @@ class StepHandler:
                 prefix_trim=self._part.part_install_dir,
             )
 
-        step_contents = StepContents(stage=True)
+        step_contents = StepContents(partitions=self._partitions, stage=True)
 
-        if self._partitions:
-            backstage_files, backstage_dirs = filesets.migratable_filesets(
-                Fileset(
-                    [f"({self._step_info.default_partition})/*"],
-                    name="backstage",
-                    default_partition=self._step_info.default_partition,
-                ),
-                self._part.part_export_dir,
-                self._step_info.default_partition,
-                self._step_info.default_partition,
-            )
-            for partition in self._partitions:
-                partition_files, partition_dirs = filesets.migratable_filesets(
-                    stage_fileset,
-                    self._part.part_install_dirs[partition],
-                    self._step_info.default_partition,
-                    partition,
-                )
-                partition_files, partition_dirs = migrate_files(
-                    files=partition_files,
-                    dirs=partition_dirs,
-                    srcdir=self._part.part_install_dirs[partition],
-                    destdir=self._part.dirs.get_stage_dir(partition),
-                    fixup_func=pkgconfig_fixup,
-                )
-                # Backstage content is managed only in the default partition
-                if partition == self._step_info.default_partition:
-                    backstage_files, backstage_dirs = migrate_files(
-                        files=backstage_files,
-                        dirs=backstage_dirs,
-                        srcdir=self._part.part_export_dir,
-                        destdir=self._part.backstage_dir,
-                    )
-                    step_contents.partitions_contents[partition] = (
-                        StagePartitionContents(
-                            files=partition_files,
-                            dirs=partition_dirs,
-                            backstage_files=backstage_files,
-                            backstage_dirs=backstage_dirs,
-                        )
-                    )
-                else:
-                    step_contents.partitions_contents[partition] = (
-                        StagePartitionContents(
-                            files=partition_files, dirs=partition_dirs
-                        )
-                    )
-        else:
-            files, dirs = filesets.migratable_filesets(
+        backstage_files, backstage_dirs = filesets.migratable_filesets(
+            Fileset(
+                ["*"],
+                name="backstage",
+                default_partition=self._step_info.default_partition,
+            ),
+            self._part.part_export_dir,
+            self._step_info.default_partition,
+            self._step_info.default_partition,
+        )
+        for partition in self._partitions:
+            partition_files, partition_dirs = filesets.migratable_filesets(
                 stage_fileset,
-                self._part.part_install_dir,
-                DEFAULT_PARTITION,
+                self._part.part_install_dirs[partition],
+                self._step_info.default_partition,
+                partition,
             )
-            files, dirs = migrate_files(
-                files=files,
-                dirs=dirs,
-                srcdir=self._part.part_install_dir,
-                destdir=self._part.stage_dir,
+            partition_files, partition_dirs = migrate_files(
+                files=partition_files,
+                dirs=partition_dirs,
+                srcdir=self._part.part_install_dirs[partition],
+                destdir=self._part.dirs.get_stage_dir(partition),
                 fixup_func=pkgconfig_fixup,
             )
-            backstage_files, backstage_dirs = filesets.migratable_filesets(
-                Fileset(["*"], name="backstage"),
-                self._part.part_export_dir,
-                DEFAULT_PARTITION,
-            )
-            backstage_files, backstage_dirs = migrate_files(
-                files=backstage_files,
-                dirs=backstage_dirs,
-                srcdir=self._part.part_export_dir,
-                destdir=self._part.backstage_dir,
-            )
-            step_contents.partitions_contents[DEFAULT_PARTITION] = (
-                StagePartitionContents(
-                    files=files,
-                    dirs=dirs,
+            if partition == self._step_info.default_partition:
+                backstage_files, backstage_dirs = migrate_files(
+                    files=backstage_files,
+                    dirs=backstage_dirs,
+                    srcdir=self._part.part_export_dir,
+                    destdir=self._part.backstage_dir,
+                )
+                step_contents.partitions_contents[partition] = StagePartitionContents(
+                    files=partition_files,
+                    dirs=partition_dirs,
                     backstage_files=backstage_files,
                     backstage_dirs=backstage_dirs,
                 )
-            )
+            else:
+                step_contents.partitions_contents[partition] = StagePartitionContents(
+                    files=partition_files, dirs=partition_dirs
+                )
 
         return step_contents
 
@@ -322,47 +285,26 @@ class StepHandler:
             )
             prime_fileset.combine(stage_fileset)
 
-        step_contents = StepContents()
+        step_contents = StepContents(partitions=self._partitions)
 
-        if self._partitions:
-            for partition in self._partitions:
-                partition_files, partition_dirs = filesets.migratable_filesets(
-                    prime_fileset,
-                    self._part.part_install_dirs[partition],
-                    self._step_info.default_partition,
-                    partition,
-                )
-
-                srcdir = self._part.dirs.get_stage_dir(partition)
-                destdir = self._part.dirs.get_prime_dir(partition)
-
-                partition_files, partition_dirs = migrate_files(
-                    files=partition_files,
-                    dirs=partition_dirs,
-                    srcdir=srcdir,
-                    destdir=destdir,
-                    permissions=self._part.spec.permissions,
-                )
-
-                step_contents.partitions_contents[partition] = StepPartitionContents(
-                    files=partition_files, dirs=partition_dirs
-                )
-
-        else:
-            files, dirs = filesets.migratable_filesets(
+        for partition in self._partitions:
+            partition_files, partition_dirs = filesets.migratable_filesets(
                 prime_fileset,
-                self._part.part_install_dir,
-                DEFAULT_PARTITION,
+                self._part.part_install_dirs[partition],
+                self._step_info.default_partition,
+                partition,
             )
-            files, dirs = migrate_files(
-                files=files,
-                dirs=dirs,
-                srcdir=self._part.stage_dir,
-                destdir=self._part.prime_dir,
+
+            partition_files, partition_dirs = migrate_files(
+                files=partition_files,
+                dirs=partition_dirs,
+                srcdir=self._part.dirs.get_stage_dir(partition),
+                destdir=self._part.dirs.get_prime_dir(partition),
                 permissions=self._part.spec.permissions,
             )
-            step_contents.partitions_contents[DEFAULT_PARTITION] = (
-                StepPartitionContents(files=files, dirs=dirs)
+
+            step_contents.partitions_contents[partition] = StepPartitionContents(
+                files=partition_files, dirs=partition_dirs
             )
 
         return step_contents
@@ -386,6 +328,11 @@ class StepHandler:
             # override-overlay runs in chroot where craftctl binary is
             # unavailable; use the bash function injection approach
             self._run_overlay_scriptlet(scriptlet, work_dir=work_dir)
+            return
+
+        if step == Step.BUILD and self._part.has_build_slices:
+            # Runs build in a sliced chroot without a craftctl client.
+            self._run_build_slices_scriptlet(scriptlet, work_dir=work_dir)
             return
 
         with tempfile.TemporaryDirectory() as tempdir:
@@ -440,20 +387,87 @@ class StepHandler:
         :param work_dir: The directory where the script will be executed.
         :param scriptlet_name: The name of the scriptlet for error reporting.
         """
-        chroot_commands = self._plugin.get_overlay_chroot_commands()
-        indented_commands = (
-            "\n".join(f"    {cmd}" for cmd in chroot_commands) or "    :"
+        self._run_craftctl_shim(
+            scriptlet,
+            default_commands=self._plugin.get_overlay_chroot_commands(),
+            work_dir=work_dir,
+            scriptlet_name=scriptlet_name,
         )
 
+    def _run_build_slices_scriptlet(self, scriptlet: str, *, work_dir: Path) -> None:
+        """Execute an override-build scriptlet inside a build-slices root.
+
+        The sliced root doesn't contain the craftctl client, so ``craftctl default``
+        is implemented as a bash function running the plugin's build commands.
+
+        :param scriptlet: The scriptlet to run.
+        :param work_dir: The directory where the script will be executed.
+        """
+        self._run_craftctl_shim(
+            scriptlet,
+            default_commands=self._plugin.get_build_commands(),
+            work_dir=work_dir,
+            scriptlet_name="override-build",
+            environment=self._env,
+            default_cwd=self._part.part_build_subdir,
+            default_error_factory=lambda stderr: errors.PluginBuildError(
+                part_name=self._part.name,
+                plugin_name=self._part.plugin_name,
+                stderr=stderr,
+            ),
+        )
+
+    def _run_craftctl_shim(
+        self,
+        scriptlet: str,
+        *,
+        default_commands: list[str],
+        work_dir: Path,
+        scriptlet_name: str,
+        environment: str | None = None,
+        default_cwd: Path | None = None,
+        default_error_factory: Callable[[bytes | None], errors.UserExecutionError]
+        | None = None,
+    ) -> None:
+        """Execute a scriptlet with an injected ``craftctl`` bash function.
+
+        Only ``craftctl default`` is supported; other subcommands fail.
+
+        :param scriptlet: The scriptlet to run.
+        :param default_commands: The commands run by ``craftctl default``.
+        :param work_dir: The directory where the script will be executed.
+        :param scriptlet_name: The name of the scriptlet for error reporting.
+        :param environment: Optional shell environment to set before the scriptlet.
+        :param default_cwd: If set, run ``craftctl default`` in a subshell in this
+            directory, isolating its shell state from the scriptlet.
+        :param default_error_factory: If set, build this error when
+            ``craftctl default`` fails inside the shimmed commands.
+        """
+        default_failed_marker = "__CRAFTCTL_DEFAULT_FAILED__"
+
+        if default_cwd is not None:
+            # A subshell body keeps plugin cd/export/set from leaking into the
+            # scriptlet, matching the separate-script built-in build behavior.
+            body = [f"cd {shlex.quote(str(default_cwd))}", *default_commands]
+            indented_commands = (
+                "    (\n" + "\n".join(f"        {cmd}" for cmd in body) + "\n    )"
+            )
+        else:
+            body = list(default_commands)
+            indented_commands = "\n".join(f"    {cmd}" for cmd in body) or "    :"
+
         preamble = (
-            "__craftctl_default() {\n"
+            f"__craftctl_default() {{\n"
             f"{indented_commands}\n"
-            "}\n"
+            f"}}\n"
             "export -f __craftctl_default\n"
             "\n"
             "craftctl() {\n"
             '    if [ "$#" -eq 1 ] && [ "$1" = "default" ]; then\n'
-            "        __craftctl_default\n"
+            '        if ! bash -euo pipefail -c "__craftctl_default"; then\n'
+            f'            (set +x; echo "{default_failed_marker}" >&2)\n'
+            "            return 1\n"
+            "        fi\n"
             "    else\n"
             f'        echo "Error: craftctl ${{1-}} cannot be used in {scriptlet_name}" >&2\n'
             "        return 1\n"
@@ -462,7 +476,10 @@ class StepHandler:
             "export -f craftctl\n"
         )
 
-        script_content = "#!/bin/bash\nset -euo pipefail\nset -x\n"
+        script_content = "#!/bin/bash\nset -euo pipefail\n"
+        if environment is not None:
+            script_content += environment + "\n"
+        script_content += "set -x\n"
         script_content += preamble + scriptlet + "\n"
 
         try:
@@ -474,6 +491,15 @@ class StepHandler:
                 check=True,
             )
         except process.ProcessError as process_error:
+            if (
+                default_error_factory is not None
+                and process_error.result.stderr is not None
+                and default_failed_marker.encode() in process_error.result.stderr
+            ):
+                stderr = process_error.result.stderr.replace(
+                    f"{default_failed_marker}\n".encode(), b""
+                )
+                raise default_error_factory(stderr) from process_error
             raise errors.ScriptletRunError(
                 part_name=self._part.name,
                 scriptlet_name=scriptlet_name,

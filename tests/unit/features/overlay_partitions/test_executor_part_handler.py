@@ -19,15 +19,17 @@ import shutil
 import stat
 from pathlib import Path
 
+import distro
 import pytest
 import yaml
 from craft_parts import errors
 from craft_parts.actions import Action, ActionType
-from craft_parts.executor.part_handler import PartHandler
+from craft_parts.executor.part_handler import MigrationContents, PartHandler
 from craft_parts.filesystem_mounts import FilesystemMounts
 from craft_parts.infos import PartInfo, ProjectInfo, StepInfo
 from craft_parts.overlays import OverlayManager
 from craft_parts.parts import Part
+from craft_parts.state_manager import states
 from craft_parts.state_manager.states import MigrationState
 from craft_parts.steps import Step
 
@@ -120,6 +122,23 @@ class TestPartHandling(test_executor_part_handler.TestPartHandling):
         assert file2.is_file()
         assert (p1.part_layer_dirs["mypart"] / "foo1").is_file()
         assert (p1.part_layer_dirs["mypart"] / "bar1").exists() is False
+
+    def test_run_overlay(self, mocker):
+        mocker.patch("craft_parts.overlays.OverlayManager.refresh_packages_list")
+        mocker.patch("craft_parts.overlays.OverlayManager.download_packages")
+        mocker.patch("craft_parts.overlays.OverlayManager.install_packages")
+
+        state = self._handler._run_overlay(
+            StepInfo(self._part_info, Step.OVERLAY), stdout=None, stderr=None
+        )
+        assert state == states.OverlayState(
+            part_properties=self._part.spec.marshal(),
+            project_options=self._part_info.project_options,
+            partitions_contents={
+                "mypart": MigrationContents(files=set(), directories=set()),
+                "yourpart": MigrationContents(files=set(), directories=set()),
+            },
+        )
 
     def test_run_overlay_with_filter(self, mocker, new_dir, partitions):
         mocker.patch("craft_parts.overlays.OverlayManager.download_packages")
@@ -579,6 +598,16 @@ def create_overlay_whiteout(name: Path) -> None:
 @pytest.mark.usefixtures("new_dir")
 class TestOverlayMigrationFilesystems:
     """Overlay migration to stage and prime test cases with a non-default filesystems."""
+
+    # The focal runners need root for these tests: they create overlayfs
+    # whiteouts (character devices with major:minor 0:0) via mknod(), and
+    # Ubuntu 20.04's 5.4 kernel only allows unprivileged users to create
+    # such devices from kernel 5.8 on.
+    pytestmark = (
+        pytest.mark.requires_root
+        if distro.id() == "ubuntu" and distro.version() == "20.04"
+        else []
+    )
 
     @pytest.fixture(autouse=True)
     def setup_method_fixture(self, new_dir, partitions):

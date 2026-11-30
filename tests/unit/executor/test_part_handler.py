@@ -131,6 +131,7 @@ class TestPartHandling:
             project_options=self._part_info.project_options,
             assets={
                 "build-packages": ["pkg3"],
+                "build-slices": [],
                 "build-snaps": [],
                 "uname": "os-info",
                 "installed-packages": ["hello=2.10"],
@@ -192,7 +193,11 @@ class TestPartHandling:
         mocker.patch("subprocess.check_output", return_value=b"os-info")
 
         step_info = StepInfo(part_info, Step.BUILD)
-        handler._run_build(step_info, stdout=None, stderr=None)
+        state = cast(
+            states.BuildState, handler._run_build(step_info, stdout=None, stderr=None)
+        )
+
+        assert state.assets["build-slices"] == ["base-files_base"]
 
         mock_chroot.assert_called_once_with(
             self._project_info.dirs.build_slices_dir,
@@ -206,6 +211,51 @@ class TestPartHandling:
         )
         mock_run_step.assert_not_called()
         assert events == ["copy", "chroot", "callback", "organize"]
+
+    @pytest.mark.usefixtures("enable_build_slices")
+    def test_build_state_tracks_shared_build_slices(self, mocker, partitions):
+        sliced = Part(
+            "sliced",
+            {"plugin": "nil", "build-slices": ["base-files_base"]},
+            partitions=partitions,
+        )
+        other = Part(
+            "other",
+            {"plugin": "nil", "build-slices": ["bash_bins"]},
+            partitions=partitions,
+        )
+        part_info = PartInfo(self._project_info, sliced)
+        overlay_manager = OverlayManager(
+            project_info=self._project_info,
+            part_list=[sliced, other],
+            base_layer_dir=None,
+            cache_level=0,
+        )
+        handler = PartHandler(
+            sliced,
+            part_info=part_info,
+            part_list=[sliced, other],
+            overlay_manager=overlay_manager,
+        )
+        mocker.patch.object(handler, "_run_step")
+        mocker.patch("craft_parts.executor.part_handler.shutil.copytree")
+        mocker.patch("craft_parts.executor.part_handler.callbacks.run_step")
+        mocker.patch("craft_parts.executor.part_handler.organize_files")
+        mocker.patch(
+            "craft_parts.packages.Repository.get_installed_packages", return_value=[]
+        )
+        mocker.patch("craft_parts.packages.snaps.get_installed_snaps", return_value=[])
+        mocker.patch("subprocess.check_output", return_value=b"os-info")
+        mocker.patch("craft_parts.executor.part_handler.chroot_runner.chroot")
+
+        state = handler._run_build(
+            StepInfo(part_info, Step.BUILD), stdout=None, stderr=None
+        )
+
+        assert state.part_properties["build-slices"] == [
+            "base-files_base",
+            "bash_bins",
+        ]
 
     def test_get_build_slices_bind_mounts(self, partitions):
         part_dir = self._part.parts_dir / self._part.name
@@ -506,6 +556,20 @@ class TestPartHandling:
         assert out == "hello\n"
         assert err == "+ echo hello\n"
         assert run_builtin_mock.mock_calls == []
+
+        if step in {Step.STAGE, Step.PRIME}:
+            assert (
+                list(
+                    handler._run_step(
+                        step_info=step_info,
+                        scriptlet_name=scriptlet,
+                        work_dir=Path(),
+                        stdout=None,
+                        stderr=None,
+                    ).partitions_contents
+                )
+                == part_info.partitions
+            )
 
     # pylint: enable=too-many-arguments
 
@@ -1209,6 +1273,10 @@ class TestFileFilter:
 
     _destdir = Path("destdir")
 
+    @staticmethod
+    def _partition() -> str:
+        return "default"
+
     @pytest.fixture(autouse=True)
     def setup_method_fixture(self, new_dir, partitions):
         (self._destdir / "dir1").mkdir(parents=True)
@@ -1222,7 +1290,7 @@ class TestFileFilter:
     def test_apply_file_filter_empty(self, new_dir, partitions):
         fileset = filesets.Fileset([])
         files, dirs = filesets.migratable_filesets(
-            fileset, self._destdir, "default", "default" if partitions else None
+            fileset, self._destdir, "default", self._partition()
         )
         part_handler._apply_file_filter(
             filter_files=files, filter_dirs=dirs, destdir=self._destdir
@@ -1238,7 +1306,7 @@ class TestFileFilter:
     def test_apply_file_filter_remove_file(self, new_dir, partitions):
         fileset = filesets.Fileset(["-file1", "-dir1/file3"])
         files, dirs = filesets.migratable_filesets(
-            fileset, self._destdir, "default", "default" if partitions else None
+            fileset, self._destdir, "default", self._partition()
         )
         part_handler._apply_file_filter(
             filter_files=files, filter_dirs=dirs, destdir=self._destdir
@@ -1254,7 +1322,7 @@ class TestFileFilter:
     def test_apply_file_filter_remove_dir(self, new_dir, partitions):
         fileset = filesets.Fileset(["-dir1", "-dir1/dir2"])
         files, dirs = filesets.migratable_filesets(
-            fileset, self._destdir, "default", "default" if partitions else None
+            fileset, self._destdir, "default", self._partition()
         )
         part_handler._apply_file_filter(
             filter_files=files, filter_dirs=dirs, destdir=self._destdir
@@ -1269,7 +1337,7 @@ class TestFileFilter:
     def test_apply_file_filter_remove_symlink(self, new_dir, partitions):
         fileset = filesets.Fileset(["-file4", "-dir3"])
         files, dirs = filesets.migratable_filesets(
-            fileset, self._destdir, "default", "default" if partitions else None
+            fileset, self._destdir, "default", self._partition()
         )
         part_handler._apply_file_filter(
             filter_files=files, filter_dirs=dirs, destdir=self._destdir
@@ -1285,7 +1353,7 @@ class TestFileFilter:
     def test_apply_file_filter_keep_file(self, new_dir, partitions):
         fileset = filesets.Fileset(["dir1/file3"])
         files, dirs = filesets.migratable_filesets(
-            fileset, self._destdir, "default", "default" if partitions else None
+            fileset, self._destdir, "default", self._partition()
         )
         part_handler._apply_file_filter(
             filter_files=files, filter_dirs=dirs, destdir=self._destdir
@@ -1336,10 +1404,11 @@ class TestHelpers:
         [
             (
                 {},
-                {None: {"a": Path("a")}},
-                {None: {"b": Path("b")}},
+                {"default": {"a": Path("a")}},
+                {"default": {"b": Path("b")}},
                 {
-                    None: MigrationState(
+                    "default": MigrationState(
+                        partition="default",
                         files={Path("a")},
                         directories={Path("b")},
                     )
