@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import textwrap
 import time
@@ -72,6 +73,28 @@ class TestLifecycleManager:
                 **self._lcm_kwargs,
             )
         assert raised.value.arch_name == "invalid"
+
+    @pytest.mark.parametrize(
+        ("source", "warns"),
+        [
+            ("$CRAFT_PROJECT_DIR", False),
+            ("${CRAFT_PROJECT_DIR}/src", False),
+            ("/opt/src", True),
+        ],
+    )
+    def test_source_location_warning(self, new_dir, caplog, source, warns):
+        caplog.set_level(logging.WARNING, logger="craft_parts")
+        self._data["parts"]["foo"]["source"] = source
+
+        lifecycle_manager.LifecycleManager(
+            self._data,
+            application_name="test_manager",
+            cache_dir=new_dir,
+            **self._lcm_kwargs,
+        )
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("outside the project directory" in m for m in messages) == warns
 
     @pytest.mark.parametrize("name", ["myapp", "Myapp_2", "MYAPP", "x"])
     def test_application_name(self, new_dir, name):
@@ -495,25 +518,22 @@ class TestOverlayDisabled:
         )
 
 
-class TestPartitionsDisabled:
-    """Partition feature must be enabled when partition are defined."""
+class TestPartitionsDefaultOnly:
+    """Projects without partitions use the default partition."""
 
     @pytest.fixture
     def parts_data(self) -> dict[str, Any]:
         return {"parts": {"foo": {"plugin": "nil"}}}
 
-    def test_partitions_disabled(self, new_dir, parts_data):
-        with pytest.raises(errors.FeatureError) as raised:
-            lifecycle_manager.LifecycleManager(
-                parts_data,
-                application_name="test",
-                cache_dir=new_dir,
-                partitions=["default"],
-            )
-        assert (
-            raised.value.message
-            == "Partitions are defined but partition feature is not enabled."
+    def test_partitions_default_only(self, new_dir, parts_data):
+        manager = lifecycle_manager.LifecycleManager(
+            parts_data,
+            application_name="test",
+            cache_dir=new_dir,
         )
+
+        assert manager.project_info.partitions == ["default"]
+        assert manager.project_info.default_partition == "default"
 
 
 class TestPluginProperties:

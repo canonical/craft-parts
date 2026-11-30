@@ -24,7 +24,10 @@ include common.mk
 format: format-ruff format-codespell format-prettier format-shfmt format-tombi format-pre-commit  ## Run all automatic formatters
 
 .PHONY: lint
-lint: lint-ruff lint-codespell lint-ty lint-prettier lint-shellcheck lint-docs lint-twine lint-uv-lockfile  ## Run all linters
+lint: lint-code lint-docs lint-twine lint-uv-lockfile  ## Run all linters
+
+.PHONY: lint-code
+lint-code: lint-ruff lint-ty lint-codespell lint-prettier lint-shfmt lint-shellcheck lint-tombi  ## Run code-specific linters
 
 .PHONY: pack
 pack: pack-pip  ## Build all packages
@@ -64,11 +67,11 @@ APT_PACKAGES += mmdebstrap
 endif
 
 # Dependencies for sources
-ifeq ($(wildcard /usr/share/doc/p7zip-*/copyright)$(wildcard /usr/share/doc/7zip/copyright),)
-ifneq ($(filter $(UBUNTU_CODENAME),plucky questing resolute stonking),)
-APT_PACKAGES += 7zip
-else
+ifeq ($(wildcard /usr/share/doc/p7zip-full/copyright /usr/share/doc/7zip/copyright),)
+ifneq ($(filter $(VERSION_CODENAME),focal jammy),)
 APT_PACKAGES += p7zip-full
+else
+APT_PACKAGES += 7zip
 endif
 endif
 ifeq ($(wildcard /usr/share/doc/curl/copyright),)
@@ -209,15 +212,15 @@ endif
 ifeq ($(wildcard /usr/share/doc/bison/copyright),)
 APT_PACKAGES += bison
 endif
-# DotNet:
+# We'll check for any dotnet SDK, but install dotnet 10 by default (dotnet 8 on older releases).
 # On focal, we'll get the snap instead.
-# On Jammy -> Oracular, use dotnet 8
-# On Plucky+, use dotnet 10
 ifeq ($(wildcard /usr/share/doc/dotnet-sdk-*/copyright),)
-ifneq ($(filter $(UBUNTU_CODENAME),jammy kinetic lunar mantic noble oracular),)
+ifneq ($(UBUNTU_CODENAME),focal)
+ifneq ($(filter $(VERSION_CODENAME),jammy noble oracular plucky questing),)
 APT_PACKAGES += dotnet-sdk-8.0
-else ifneq ($(filter $(UBUNTU_CODENAME),plucky questing resolute stonking),)
+else
 APT_PACKAGES += dotnet-sdk-10.0
+endif
 endif
 endif
 ifeq ($(wildcard /usr/share/doc/gcc/copyright),)
