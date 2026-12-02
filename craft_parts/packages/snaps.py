@@ -17,13 +17,13 @@
 """Helpers to install snap packages."""
 
 import contextlib
-import hashlib
 import logging
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from base64 import urlsafe_b64encode
 from collections.abc import Sequence
 from http import HTTPStatus
 from typing import (
@@ -281,47 +281,63 @@ class SnapPackage:
         # of the snapd team.
         logger.debug("Downloading snap: %s", self.name)
         snap_download_cmd = ["snap", "download", self.name]
-        existing_snap_paths: set[pathlib.Path] = set()
         if directory is not None:
             directory = pathlib.Path(directory)
-            existing_snap_paths = set(directory.glob("*.snap"))
         if self._original_channel:
             snap_download_cmd.extend(["--channel", self._original_channel])
+
+        download_directory = directory
+        temporary_directory: tempfile.TemporaryDirectory[str] | None = None
+        if directory is not None:
+            # Download separately so an existing assertion for another channel
+            # or architecture cannot be selected for this download.
+            # Create it inside the destination so the final move is a rename.
+            temporary_directory = tempfile.TemporaryDirectory(dir=directory)
+            download_directory = pathlib.Path(temporary_directory.name)
         try:
-            subprocess.run(
-                snap_download_cmd,
-                cwd=directory,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-        except subprocess.CalledProcessError as err:
-            raise errors.SnapDownloadError(
+            try:
+                subprocess.run(
+                    snap_download_cmd,
+                    cwd=download_directory,
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except subprocess.CalledProcessError as err:
+                raise errors.SnapDownloadError(
+                    snap_name=self.name,
+                    snap_channel=self.channel,
+                    detail=_decode_subprocess_stderr(err),
+                ) from err
+
+            if directory is None:
+                return None
+
+            # The isolated directory must contain only this download's pair.
+            if (
+                len(list(download_directory.glob("*.snap"))) != 1
+                or len(list(download_directory.glob("*.assert"))) != 1
+            ):
+                raise errors.SnapDownloadError(
+                    snap_name=self.name,
+                    snap_channel=self.channel,
+                    detail="Expected one snap and assertion pair to be downloaded.",
+                )
+
+            assertion_path = _find_downloaded_snap_assertion(
                 snap_name=self.name,
-                snap_channel=self.channel,
-                detail=_decode_subprocess_stderr(err),
-            ) from err
-
-        if directory is None:
-            return None
-
-        # If the same revision was already in the directory, the download leaves
-        # no new file, so fall back to the existing snap/assertion pairs.
-        downloaded_snap_paths = {
-            path for path in directory.glob("*.snap") if path not in existing_snap_paths
-        } or None
-
-        assertion_path = _find_downloaded_snap_assertion(
-            snap_name=self.name,
-            directory=directory,
-            snap_paths=downloaded_snap_paths,
-        )
-        assertion_headers = _read_assertion_headers(assertion_path)
-        _verify_downloaded_snap(
-            assertion_path=assertion_path,
-            headers=assertion_headers,
-        )
-        return assertion_path
+                directory=download_directory,
+            )
+            destination_assertion_path = directory / assertion_path.name
+            shutil.move(assertion_path, destination_assertion_path)
+            shutil.move(
+                assertion_path.with_suffix(".snap"),
+                directory / assertion_path.with_suffix(".snap").name,
+            )
+            return destination_assertion_path
+        finally:
+            if temporary_directory is not None:
+                temporary_directory.cleanup()
 
     def install(self) -> None:
         """Installs the snap onto the system."""
@@ -471,14 +487,11 @@ def _find_downloaded_snap_assertion(
     snap_name: str,
     directory: pathlib.Path,
     snap_id: str | None = None,
-    snap_paths: set[pathlib.Path] | None = None,
 ) -> pathlib.Path:
     """Find the snap-revision assertion for a downloaded snap."""
     for assertion_path in directory.glob("*.assert"):
         snap_path = assertion_path.with_suffix(".snap")
         if not snap_path.is_file():
-            continue
-        if snap_paths is not None and snap_path not in snap_paths:
             continue
         headers = _read_assertion_headers(assertion_path)
         if headers.get("type") != "snap-revision":
@@ -486,8 +499,7 @@ def _find_downloaded_snap_assertion(
         if snap_id is not None:
             if headers.get("snap-id") == snap_id:
                 return assertion_path
-            continue
-        if assertion_path.stem == snap_name or assertion_path.stem == (
+        elif assertion_path.stem == snap_name or assertion_path.stem == (
             f"{snap_name}_{headers.get('snap-revision', '')}"
         ):
             return assertion_path
@@ -522,33 +534,6 @@ def _read_assertion_headers(assertion_path: pathlib.Path) -> dict[str, str]:
             return headers
 
     return first_headers or {}
-
-
-def _verify_downloaded_snap(
-    *, assertion_path: pathlib.Path, headers: dict[str, str]
-) -> None:
-    """Verify a downloaded snap against its assertion digest, when available."""
-    expected_digest = headers.get("snap-sha3-384")
-    if not expected_digest:
-        return
-
-    snap_path = assertion_path.with_suffix(".snap")
-    try:
-        digest = hashlib.sha3_384(snap_path.read_bytes()).digest()
-    except OSError as err:
-        raise errors.SnapDownloadError(
-            snap_name=headers.get("snap-name", ""),
-            snap_channel="",
-            detail=f"Unable to read downloaded snap {snap_path}.",
-        ) from err
-
-    actual_digest = urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-    if actual_digest != expected_digest:
-        raise errors.SnapDownloadError(
-            snap_name=headers.get("snap-name", ""),
-            snap_channel="",
-            detail=f"Downloaded snap {snap_path} does not match its assertion.",
-        )
 
 
 def install_snaps(

@@ -666,6 +666,38 @@ class TestSnapPackageLifecycle:
             )
             assert downloaded == ["fake-snap=42"]
 
+    def test_download_snaps_matches_channel_with_multiple_existing_revisions(
+        self, mocker, tmp_path
+    ):
+        for revision in (41, 42):
+            snap_path = tmp_path / f"fake-snap_{revision}.snap"
+            snap_path.write_bytes(b"fake snap")
+            (tmp_path / f"fake-snap_{revision}.assert").write_text(
+                "type: snap-revision\n"
+                "snap-id: fake-snap-id\n"
+                f"snap-revision: {revision}\n\n"
+                "signature\n"
+            )
+
+        def download(cmd, *, cwd, **kwargs):
+            revision = "41" if "stable" in cmd else "42"
+            snap_path = cwd / f"fake-snap_{revision}.snap"
+            snap_path.write_bytes(b"fake snap")
+            (cwd / f"fake-snap_{revision}.assert").write_text(
+                "type: snap-revision\n"
+                "snap-id: fake-snap-id\n"
+                f"snap-revision: {revision}\n\n"
+                "signature\n"
+            )
+
+        mocker.patch("craft_parts.packages.snaps.subprocess.run", side_effect=download)
+
+        downloaded = snaps.download_snaps(
+            snaps_list=["fake-snap@stable", "fake-snap@edge"], directory=tmp_path
+        )
+
+        assert downloaded == ["fake-snap@stable=41", "fake-snap@edge=42"]
+
     def test_download_snaps_does_not_query_store_after_download(
         self, fake_snap_command, mocker, tmp_path
     ):
