@@ -313,6 +313,9 @@ class SnapPackage:
             if directory is None:
                 return None
 
+            if download_directory is None:
+                return None
+
             # The isolated directory must contain only this download's pair.
             if (
                 len(list(download_directory.glob("*.snap"))) != 1
