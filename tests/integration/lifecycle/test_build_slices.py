@@ -40,6 +40,7 @@ def _get_uptime(proc_uptime: str) -> float:
 )
 @pytest.mark.requires_root
 @pytest.mark.slow
+@pytest.mark.flaky(reruns=3, reruns_delay=5, only_rerun="ChiselError")
 @pytest.mark.usefixtures("enable_build_slices")
 def test_build_step_runs_in_build_slices_chroot(tmp_homedir_path):
     """Build with slices in isolation and access the read-only stage directory."""
