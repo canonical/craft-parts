@@ -19,7 +19,6 @@ Changelog
 
   For a complete list of commits, check out the `X.Y.Z`_ release on GitHub.
 
-
 .. _release-3.0.0:
 
 3.0.0 (2026-MM-DD)
@@ -47,6 +46,29 @@ New features:
 
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 
+
+.. _release-2.38.3:
+
+2.38.3 (2026-12-03)
+-------------------
+
+Bug fixes:
+
+- Operations on the overlay no longer discard generated certificates data (#1830).
+
+For a complete list of commits, check out the `2.38.3`_ release on GitHub.
+
+
+.. _release-2.38.2:
+
+2.38.2 (2026-11-23)
+-------------------
+
+Documentation:
+
+- Fix the "scriptlet" typo in the overlay parameters documentation.
+
+For a complete list of commits, check out the `2.38.2`_ release on GitHub.
 
 .. _release-2.38.1:
 
@@ -2047,6 +2069,8 @@ For a complete list of commits, check out the `2.0.0`_ release on GitHub.
 .. _Poetry: https://python-poetry.org
 
 .. _3.0.0: https://github.com/canonical/craft-parts/releases/tag/3.0.0
+.. _2.38.3: https://github.com/canonical/craft-parts/releases/tag/2.38.3
+.. _2.38.2: https://github.com/canonical/craft-parts/releases/tag/2.38.2
 .. _2.38.1: https://github.com/canonical/craft-parts/releases/tag/2.38.1
 .. _2.38.0: https://github.com/canonical/craft-parts/releases/tag/2.38.0
 .. _2.37.3: https://github.com/canonical/craft-parts/releases/tag/2.37.3
