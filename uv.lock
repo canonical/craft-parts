@@ -425,6 +425,7 @@ toml = [
 name = "craft-parts"
 source = { editable = "." }
 dependencies = [
+    { name = "distro" },
     { name = "lxml" },
     { name = "pydantic" },
     { name = "pyxdg" },
@@ -440,7 +441,6 @@ dependencies = [
 dev = [
     { name = "build" },
     { name = "coverage", extra = ["toml"] },
-    { name = "distro" },
     { name = "hypothesis" },
     { name = "jsonschema" },
     { name = "pyfakefs" },
@@ -540,6 +540,7 @@ types = [
 
 [package.metadata]
 requires-dist = [
+    { name = "distro", specifier = ">=1.8" },
     { name = "lxml", specifier = ">=5.3.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pyxdg" },
@@ -555,7 +556,6 @@ requires-dist = [
 dev = [
     { name = "build" },
     { name = "coverage", extras = ["toml"], specifier = "~=7.4" },
-    { name = "distro", specifier = ">=1.9.0" },
     { name = "hypothesis" },
     { name = "jsonschema" },
     { name = "pyfakefs", specifier = "~=6.1" },
