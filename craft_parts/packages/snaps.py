@@ -19,8 +19,11 @@
 import contextlib
 import logging
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from collections.abc import Sequence
 from http import HTTPStatus
 from typing import (
@@ -42,6 +45,8 @@ _STORE_ASSERTION = [
 # pylint: enable=line-too-long
 
 _CHANNEL_RISKS = ["stable", "candidate", "beta", "edge"]
+_SNAPD_READY_TIMEOUT = 15.0
+_SNAPD_READY_POLL_INTERVAL = 0.5
 logger = logging.getLogger(__name__)
 
 
@@ -174,6 +179,11 @@ class SnapPackage:
                     retry_count -= 1
                     if retry_count == 0:
                         raise
+                    # snapd may be briefly unable to service requests, e.g.
+                    # while restarting shortly after a build instance is
+                    # created (SNAPDENG-36387), so wait for it before retrying.
+                    time.sleep(_SNAPD_READY_POLL_INTERVAL)
+                    _wait_for_snapd_ready()
 
         return self._store_snap_info
 
@@ -263,28 +273,74 @@ class SnapPackage:
         # available in the store.
         return self.installed or self.in_store
 
-    def download(self, *, directory: str | pathlib.Path | None = None) -> None:
+    def download(
+        self, *, directory: str | pathlib.Path | None = None
+    ) -> pathlib.Path | None:
         """Download a given snap."""
         # We use the `snap download` command here on recommendation
         # of the snapd team.
         logger.debug("Downloading snap: %s", self.name)
         snap_download_cmd = ["snap", "download", self.name]
+        if directory is not None:
+            directory = pathlib.Path(directory)
         if self._original_channel:
             snap_download_cmd.extend(["--channel", self._original_channel])
+
+        download_directory = directory
+        temporary_directory: tempfile.TemporaryDirectory[str] | None = None
+        if directory is not None:
+            # Download separately so an existing assertion for another channel
+            # or architecture cannot be selected for this download.
+            # Create it inside the destination so the final move is a rename.
+            temporary_directory = tempfile.TemporaryDirectory(dir=directory)
+            download_directory = pathlib.Path(temporary_directory.name)
         try:
-            subprocess.run(
-                snap_download_cmd,
-                cwd=directory,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-        except subprocess.CalledProcessError as err:
-            raise errors.SnapDownloadError(
+            try:
+                subprocess.run(
+                    snap_download_cmd,
+                    cwd=download_directory,
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except subprocess.CalledProcessError as err:
+                raise errors.SnapDownloadError(
+                    snap_name=self.name,
+                    snap_channel=self.channel,
+                    detail=_decode_subprocess_stderr(err),
+                ) from err
+
+            if directory is None:
+                return None
+
+            if download_directory is None:
+                return None
+
+            # The isolated directory must contain only this download's pair.
+            if (
+                len(list(download_directory.glob("*.snap"))) != 1
+                or len(list(download_directory.glob("*.assert"))) != 1
+            ):
+                raise errors.SnapDownloadError(
+                    snap_name=self.name,
+                    snap_channel=self.channel,
+                    detail="Expected one snap and assertion pair to be downloaded.",
+                )
+
+            assertion_path = _find_downloaded_snap_assertion(
                 snap_name=self.name,
-                snap_channel=self.channel,
-                detail=_decode_subprocess_stderr(err),
-            ) from err
+                directory=download_directory,
+            )
+            destination_assertion_path = directory / assertion_path.name
+            shutil.move(assertion_path, destination_assertion_path)
+            shutil.move(
+                assertion_path.with_suffix(".snap"),
+                directory / assertion_path.with_suffix(".snap").name,
+            )
+            return destination_assertion_path
+        finally:
+            if temporary_directory is not None:
+                temporary_directory.cleanup()
 
     def install(self) -> None:
         """Installs the snap onto the system."""
@@ -349,16 +405,138 @@ class SnapPackage:
         self._is_installed = None
 
 
-def download_snaps(*, snaps_list: Sequence[str], directory: pathlib.Path) -> None:
+def _wait_for_snapd_ready(timeout: float = _SNAPD_READY_TIMEOUT) -> None:
+    """Wait for snapd to be ready, giving up silently after ``timeout`` seconds.
+
+    Runs ``snap wait system seed.loaded`` until it succeeds. It fails fast while
+    snapd is restarting, so it is retried after a short delay. If snapd is still
+    not ready when the timeout expires, this returns anyway and the caller's
+    next request reports the failure.
+    """
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            subprocess.run(
+                ["snap", "wait", "system", "seed.loaded"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=remaining,
+            )
+        except subprocess.TimeoutExpired:  # noqa: PERF203
+            break
+        except subprocess.CalledProcessError as err:
+            logger.debug(
+                "snapd not ready yet: %s", _decode_subprocess_stderr(err) or err
+            )
+            time.sleep(_SNAPD_READY_POLL_INTERVAL)
+        else:
+            return
+    logger.debug("Timed out waiting for snapd to be ready after %ss", timeout)
+
+
+def download_snaps(*, snaps_list: Sequence[str], directory: pathlib.Path) -> list[str]:
     """Download snaps of the format <snap-name>[@<channel>] into directory.
 
     The target directory is created if it does not exist.
+
+    :return: The downloaded snaps, with a channel (if any) normalized to the
+        ``<snap>@channel`` form and the revision appended as
+        ``<snap>[@channel]=revision``.
     """
     directory.mkdir(parents=True, exist_ok=True)
+    downloaded_snaps: list[str] = []
     for snap in snaps_list:
         snap_pkg = SnapPackage(snap)
         logger.debug("Downloading snap %s", snap_pkg.name)
-        snap_pkg.download(directory=directory)
+        assertion_path = snap_pkg.download(directory=directory)
+
+        revision = _get_downloaded_snap_revision(
+            snap_name=snap_pkg.name,
+            directory=directory,
+            assertion_path=assertion_path,
+        )
+        snap_name, snap_channel = _get_parsed_snap(snap)
+        normalized_snap = f"{snap_name}@{snap_channel}" if snap_channel else snap_name
+        downloaded_snaps.append(f"{normalized_snap}={revision}")
+
+    return downloaded_snaps
+
+
+def _get_downloaded_snap_revision(
+    *,
+    snap_name: str,
+    directory: pathlib.Path,
+    snap_id: str | None = None,
+    assertion_path: pathlib.Path | None = None,
+) -> str:
+    """Read the revision from a downloaded snap-revision assertion."""
+    assertion_path = assertion_path or _find_downloaded_snap_assertion(
+        snap_name=snap_name, snap_id=snap_id, directory=directory
+    )
+    headers = _read_assertion_headers(assertion_path)
+    try:
+        return headers["snap-revision"]
+    except KeyError as err:
+        raise errors.SnapDownloadError(
+            snap_name=snap_name,
+            snap_channel="",
+            detail=f"Assertion {assertion_path} has no snap revision.",
+        ) from err
+
+
+def _find_downloaded_snap_assertion(
+    *,
+    snap_name: str,
+    directory: pathlib.Path,
+    snap_id: str | None = None,
+) -> pathlib.Path:
+    """Find the snap-revision assertion for a downloaded snap."""
+    for assertion_path in directory.glob("*.assert"):
+        snap_path = assertion_path.with_suffix(".snap")
+        if not snap_path.is_file():
+            continue
+        headers = _read_assertion_headers(assertion_path)
+        if headers.get("type") != "snap-revision":
+            continue
+        if snap_id is not None:
+            if headers.get("snap-id") == snap_id:
+                return assertion_path
+        elif assertion_path.stem == snap_name or assertion_path.stem == (
+            f"{snap_name}_{headers.get('snap-revision', '')}"
+        ):
+            return assertion_path
+
+    raise errors.SnapDownloadError(
+        snap_name=snap_name,
+        snap_channel="",
+        detail=f"No snap-revision assertion found in {directory}.",
+    )
+
+
+def _read_assertion_headers(assertion_path: pathlib.Path) -> dict[str, str]:
+    """Read the snap-revision headers from an assertion file."""
+    try:
+        content = assertion_path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+
+    first_headers: dict[str, str] | None = None
+    for assertion in content.replace("\r\n", "\n").split("\n\n"):
+        headers: dict[str, str] = {}
+        for line in assertion.splitlines():
+            try:
+                name, value = line.split(":", 1)
+            except ValueError:
+                continue
+            headers[name] = value.lstrip()
+
+        if first_headers is None:
+            first_headers = headers
+        if headers.get("type") == "snap-revision":
+            return headers
+
+    return first_headers or {}
 
 
 def install_snaps(

@@ -14,9 +14,11 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import subprocess
 from pathlib import Path
 
 import pytest
+import requests
 from craft_parts.packages import errors, snaps
 from requests import Response, exceptions
 
@@ -318,12 +320,12 @@ class TestSnapPackageIsValid:
 
     def test_installed(self):
         snap_pkg = snaps.SnapPackage("fake-snap/strict/stable/branch")
-        snap_pkg.get_local_snap_info = lambda: {"channel": "strict/stable/branch"}  # ty: ignore[invalid-assignment]
+        snap_pkg.get_local_snap_info = lambda: {"channel": "strict/stable/branch"}
         assert snap_pkg.is_valid()
 
     def test_installed_stable(self):
         snap_pkg = snaps.SnapPackage("fake-snap")
-        snap_pkg.get_local_snap_info = lambda: {"channel": "stable"}  # ty: ignore[invalid-assignment]
+        snap_pkg.get_local_snap_info = lambda: {"channel": "stable"}
         assert snap_pkg.is_valid()
 
     def test_404(self, fake_snapd):
@@ -523,18 +525,28 @@ class TestSnapPackageLifecycle:
         self, fake_snapd, fake_snap_command, snap_name_with_channel
     ):
         fake_snapd.find_result = [
-            {"fake-snap": {"channels": {"latest/stable": {"confinement": "strict"}}}},
+            {
+                "fake-snap": {
+                    "snap-id": "fake-snap-id",
+                    "channels": {"latest/stable": {"confinement": "strict"}},
+                }
+            },
             {
                 "other-fake-snap": {
-                    "channels": {"latest/stable": {"confinement": "strict"}}
+                    "snap-id": "other-fake-snap-id",
+                    "channels": {"latest/stable": {"confinement": "strict"}},
                 }
             },
         ]
 
-        snaps.download_snaps(
+        downloaded = snaps.download_snaps(
             snaps_list=["fake-snap", snap_name_with_channel],
             directory=Path("fakedir"),
         )
+        assert downloaded == [
+            "fake-snap=42",
+            "other-fake-snap@latest/stable=42",
+        ]
         assert fake_snap_command.calls == [
             ["snap", "download", "fake-snap"],
             [
@@ -563,6 +575,142 @@ class TestSnapPackageLifecycle:
             ["snap", "download", "fake-snap"],
             ["snap", "download", "other-invalid"],
         ]
+
+    def test_download_snaps_reads_revision_from_assertion(self, tmp_path):
+        assertion = tmp_path / "fake-snap_123.assert"
+        assertion.with_suffix(".snap").write_bytes(b"snap")
+        assertion.write_text(
+            "type: account-key\n"
+            "account-id: developer-id\n\n"
+            "type: snap-revision\n"
+            "snap-id: snap-id\n"
+            "snap-revision: 123\n\n"
+            "signature\n"
+        )
+
+        assert (
+            snaps._get_downloaded_snap_revision(
+                snap_name="fake-snap", directory=tmp_path
+            )
+            == "123"
+        )
+
+    def test_download_snaps_reads_revision_for_store_snap_id(self, tmp_path):
+        assertion = tmp_path / "downloaded_123.assert"
+        assertion.with_suffix(".snap").write_bytes(b"snap")
+        assertion.write_text(
+            "type: snap-revision\n"
+            "snap-id: expected-snap-id\n"
+            "snap-revision: 123\n\n"
+            "signature\n"
+        )
+
+        assert (
+            snaps._get_downloaded_snap_revision(
+                snap_name="fake-snap",
+                snap_id="expected-snap-id",
+                directory=tmp_path,
+            )
+            == "123"
+        )
+
+    def test_find_downloaded_snap_assertion_requires_matching_snap(self, tmp_path):
+        assertion = tmp_path / "fake-snap_123.assert"
+        assertion.write_text(
+            "type: snap-revision\nsnap-id: snap-id\nsnap-revision: 123\n\nsignature\n"
+        )
+
+        with pytest.raises(errors.SnapDownloadError):
+            snaps._find_downloaded_snap_assertion(
+                snap_name="fake-snap", directory=tmp_path
+            )
+
+    def test_download_snaps_uses_assertion_from_current_download(
+        self, fake_snapd, fake_snap_command, tmp_path
+    ):
+        fake_snapd.find_result = [
+            {
+                "fake-snap": {
+                    "snap-id": "fake-snap-id",
+                    "channels": {"latest/stable": {"confinement": "strict"}},
+                }
+            }
+        ]
+        old_assertion = tmp_path / "fake-snap_41.assert"
+        old_assertion.with_suffix(".snap").write_bytes(b"old snap")
+        old_assertion.write_text(
+            "type: snap-revision\n"
+            "snap-id: fake-snap-id\n"
+            "snap-revision: 41\n\n"
+            "signature\n"
+        )
+
+        downloaded = snaps.download_snaps(snaps_list=["fake-snap"], directory=tmp_path)
+
+        assert downloaded == ["fake-snap=42"]
+
+    def test_download_snaps_same_revision_again(
+        self, fake_snapd, fake_snap_command, tmp_path
+    ):
+        fake_snapd.find_result = [
+            {
+                "fake-snap": {
+                    "snap-id": "fake-snap-id",
+                    "channels": {"latest/stable": {"confinement": "strict"}},
+                }
+            }
+        ]
+        for _ in range(2):
+            downloaded = snaps.download_snaps(
+                snaps_list=["fake-snap"], directory=tmp_path
+            )
+            assert downloaded == ["fake-snap=42"]
+
+    def test_download_snaps_matches_channel_with_multiple_existing_revisions(
+        self, mocker, tmp_path
+    ):
+        for revision in (41, 42):
+            snap_path = tmp_path / f"fake-snap_{revision}.snap"
+            snap_path.write_bytes(b"fake snap")
+            (tmp_path / f"fake-snap_{revision}.assert").write_text(
+                "type: snap-revision\n"
+                "snap-id: fake-snap-id\n"
+                f"snap-revision: {revision}\n\n"
+                "signature\n"
+            )
+
+        def download(cmd, *, cwd, **kwargs):
+            revision = "41" if "stable" in cmd else "42"
+            snap_path = cwd / f"fake-snap_{revision}.snap"
+            snap_path.write_bytes(b"fake snap")
+            (cwd / f"fake-snap_{revision}.assert").write_text(
+                "type: snap-revision\n"
+                "snap-id: fake-snap-id\n"
+                f"snap-revision: {revision}\n\n"
+                "signature\n"
+            )
+
+        mocker.patch("craft_parts.packages.snaps.subprocess.run", side_effect=download)
+
+        downloaded = snaps.download_snaps(
+            snaps_list=["fake-snap@stable", "fake-snap@edge"], directory=tmp_path
+        )
+
+        assert downloaded == ["fake-snap@stable=41", "fake-snap@edge=42"]
+
+    def test_download_snaps_does_not_query_store_after_download(
+        self, fake_snap_command, mocker, tmp_path
+    ):
+        get_store_snap_info = mocker.patch.object(
+            snaps.SnapPackage,
+            "get_store_snap_info",
+            side_effect=AssertionError("store lookup should not be needed"),
+        )
+
+        downloaded = snaps.download_snaps(snaps_list=["fake-snap"], directory=tmp_path)
+
+        assert downloaded == ["fake-snap=42"]
+        get_store_snap_info.assert_not_called()
 
     def test_refresh_to_classic(self, fake_snapd, fake_snap_command):
         fake_snapd.find_result = [
@@ -892,6 +1040,8 @@ class TestSnapPackageLifecycle:
         assert installed_snaps == ["fake-base-snap=test-fake-base-snap-revision"]
 
     def test_install_snaps_store_query_http_error(self, mocker):
+        mocker.patch("craft_parts.packages.snaps.time.sleep")
+        mocker.patch("craft_parts.packages.snaps._wait_for_snapd_ready")
         response = Response()
         response.status_code = 500
         http_error = exceptions.HTTPError(response=response)
@@ -904,6 +1054,102 @@ class TestSnapPackageLifecycle:
             snaps.install_snaps(["fake-snap"])
 
         assert get_store_snap_info.call_count == 5
+
+
+class TestStoreQueryRetries:
+    """Store queries through snapd wait for snapd to be ready between retries."""
+
+    @staticmethod
+    def _transient_error():
+        response = requests.Response()
+        response.status_code = 500
+        return requests.exceptions.HTTPError(response=response)
+
+    def test_get_store_snap_info_retries_transient_errors(self, mocker):
+        """Transient HTTP errors are retried after waiting for snapd."""
+        fake_sleep = mocker.patch("craft_parts.packages.snaps.time.sleep")
+        fake_wait = mocker.patch("craft_parts.packages.snaps._wait_for_snapd_ready")
+        store_info = {"channel": "stable", "type": "app"}
+        mocker.patch(
+            "craft_parts.packages.snaps._get_store_snap_info",
+            side_effect=[self._transient_error(), self._transient_error(), store_info],
+        )
+        snap_pkg = snaps.SnapPackage("fake-snap")
+        assert snap_pkg.get_store_snap_info() == store_info
+        assert fake_sleep.call_count == 2
+        assert fake_wait.call_count == 2
+
+    def test_get_store_snap_info_gives_up_after_retries(self, mocker):
+        """After exhausting all attempts the last error is raised."""
+        mocker.patch("craft_parts.packages.snaps.time.sleep")
+        fake_wait = mocker.patch("craft_parts.packages.snaps._wait_for_snapd_ready")
+        mocker.patch(
+            "craft_parts.packages.snaps._get_store_snap_info",
+            side_effect=self._transient_error(),
+        )
+        snap_pkg = snaps.SnapPackage("fake-snap")
+        with pytest.raises(requests.exceptions.HTTPError):
+            snap_pkg.get_store_snap_info()
+        # No wait after the final attempt.
+        assert fake_wait.call_count == 4
+
+
+class TestWaitForSnapdReady:
+    WAIT_CMD = ["snap", "wait", "system", "seed.loaded"]
+
+    @staticmethod
+    def _not_ready():
+        return subprocess.CalledProcessError(
+            returncode=1, cmd="snap", stderr=b"daemon is stopping"
+        )
+
+    def test_ready(self, mocker):
+        fake_run = mocker.patch("craft_parts.packages.snaps.subprocess.run")
+        fake_sleep = mocker.patch("craft_parts.packages.snaps.time.sleep")
+
+        snaps._wait_for_snapd_ready()
+
+        assert fake_run.call_count == 1
+        assert fake_run.call_args.args[0] == self.WAIT_CMD
+        fake_sleep.assert_not_called()
+
+    def test_retries_until_ready(self, mocker):
+        fake_run = mocker.patch(
+            "craft_parts.packages.snaps.subprocess.run",
+            side_effect=[self._not_ready(), self._not_ready(), None],
+        )
+        fake_sleep = mocker.patch("craft_parts.packages.snaps.time.sleep")
+
+        snaps._wait_for_snapd_ready()
+
+        assert fake_run.call_count == 3
+        assert fake_sleep.call_count == 2
+
+    def test_gives_up_after_timeout(self, mocker):
+        # Each check of the clock advances it by 4 seconds: attempts at 4, 8, 12.
+        clock = iter(range(0, 100, 4))
+        mocker.patch(
+            "craft_parts.packages.snaps.time.monotonic", side_effect=lambda: next(clock)
+        )
+        fake_run = mocker.patch(
+            "craft_parts.packages.snaps.subprocess.run", side_effect=self._not_ready()
+        )
+        mocker.patch("craft_parts.packages.snaps.time.sleep")
+
+        snaps._wait_for_snapd_ready(timeout=15)  # does not raise
+
+        assert fake_run.call_count == 3
+
+    def test_gives_up_if_snap_wait_hangs(self, mocker):
+        fake_run = mocker.patch(
+            "craft_parts.packages.snaps.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd="snap", timeout=15),
+        )
+
+        snaps._wait_for_snapd_ready(timeout=15)  # does not raise
+
+        assert fake_run.call_count == 1
+        assert 0 < fake_run.call_args.kwargs["timeout"] <= 15
 
 
 class TestInstalledSnaps:

@@ -92,7 +92,10 @@ class TestPartHandling:
             "craft_parts.packages.Repository.fetch_stage_packages",
             return_value=["pkg1", "pkg2"],
         )
-        mocker.patch("craft_parts.packages.snaps.download_snaps")
+        mocker.patch(
+            "craft_parts.packages.snaps.download_snaps",
+            return_value=["snap1=42"],
+        )
         mocker.patch("craft_parts.overlays.OverlayManager.download_packages")
 
         state = self._handler._run_pull(
@@ -103,10 +106,28 @@ class TestPartHandling:
             project_options=self._part_info.project_options,
             assets={
                 "stage-packages": ["pkg1", "pkg2"],
-                "stage-snaps": ["snap1"],
+                "stage-snaps": ["snap1=42"],
                 "source-details": None,
             },
         )
+
+    def test_run_pull_removes_stale_stage_snaps(self, mocker, new_dir):
+        mocker.patch("craft_parts.executor.step_handler.StepHandler._builtin_pull")
+        mocker.patch("craft_parts.packages.Repository.fetch_stage_packages")
+        mocker.patch("craft_parts.packages.snaps.download_snaps", return_value=[])
+        mocker.patch("craft_parts.overlays.OverlayManager.download_packages")
+
+        snaps_dir = self._part.part_snaps_dir
+        snaps_dir.mkdir(parents=True)
+        stale = [snaps_dir / "snap1_1.snap", snaps_dir / "snap1_1.assert"]
+        for path in stale:
+            path.write_text("stale")
+
+        self._handler._run_pull(
+            StepInfo(self._part_info, Step.PULL), stdout=None, stderr=None
+        )
+
+        assert not any(path.exists() for path in stale)
 
     def test_run_build(self, mocker):
         mock_chroot = mocker.patch(
@@ -556,6 +577,20 @@ class TestPartHandling:
         assert out == "hello\n"
         assert err == "+ echo hello\n"
         assert run_builtin_mock.mock_calls == []
+
+        if step in {Step.STAGE, Step.PRIME}:
+            assert (
+                list(
+                    handler._run_step(
+                        step_info=step_info,
+                        scriptlet_name=scriptlet,
+                        work_dir=Path(),
+                        stdout=None,
+                        stderr=None,
+                    ).partitions_contents
+                )
+                == part_info.partitions
+            )
 
     # pylint: enable=too-many-arguments
 
@@ -1066,6 +1101,7 @@ class TestPackages:
     def test_fetch_stage_snaps(self, mocker, new_dir, partitions):
         mock_download_snaps = mocker.patch(
             "craft_parts.packages.snaps.download_snaps",
+            return_value=["word-salad=42"],
         )
 
         p1 = Part(
@@ -1083,7 +1119,7 @@ class TestPackages:
         )
 
         result = handler._fetch_stage_snaps()
-        assert result == ["word-salad"]
+        assert result == ["word-salad=42"]
         mock_download_snaps.assert_called_once_with(
             snaps_list=["word-salad"],
             directory=Path(new_dir, "parts/p1/stage_snaps"),
@@ -1259,6 +1295,10 @@ class TestFileFilter:
 
     _destdir = Path("destdir")
 
+    @staticmethod
+    def _partition() -> str:
+        return "default"
+
     @pytest.fixture(autouse=True)
     def setup_method_fixture(self, new_dir, partitions):
         (self._destdir / "dir1").mkdir(parents=True)
@@ -1272,7 +1312,7 @@ class TestFileFilter:
     def test_apply_file_filter_empty(self, new_dir, partitions):
         fileset = filesets.Fileset([])
         files, dirs = filesets.migratable_filesets(
-            fileset, self._destdir, "default", "default" if partitions else None
+            fileset, self._destdir, "default", self._partition()
         )
         part_handler._apply_file_filter(
             filter_files=files, filter_dirs=dirs, destdir=self._destdir
@@ -1288,7 +1328,7 @@ class TestFileFilter:
     def test_apply_file_filter_remove_file(self, new_dir, partitions):
         fileset = filesets.Fileset(["-file1", "-dir1/file3"])
         files, dirs = filesets.migratable_filesets(
-            fileset, self._destdir, "default", "default" if partitions else None
+            fileset, self._destdir, "default", self._partition()
         )
         part_handler._apply_file_filter(
             filter_files=files, filter_dirs=dirs, destdir=self._destdir
@@ -1304,7 +1344,7 @@ class TestFileFilter:
     def test_apply_file_filter_remove_dir(self, new_dir, partitions):
         fileset = filesets.Fileset(["-dir1", "-dir1/dir2"])
         files, dirs = filesets.migratable_filesets(
-            fileset, self._destdir, "default", "default" if partitions else None
+            fileset, self._destdir, "default", self._partition()
         )
         part_handler._apply_file_filter(
             filter_files=files, filter_dirs=dirs, destdir=self._destdir
@@ -1319,7 +1359,7 @@ class TestFileFilter:
     def test_apply_file_filter_remove_symlink(self, new_dir, partitions):
         fileset = filesets.Fileset(["-file4", "-dir3"])
         files, dirs = filesets.migratable_filesets(
-            fileset, self._destdir, "default", "default" if partitions else None
+            fileset, self._destdir, "default", self._partition()
         )
         part_handler._apply_file_filter(
             filter_files=files, filter_dirs=dirs, destdir=self._destdir
@@ -1335,7 +1375,7 @@ class TestFileFilter:
     def test_apply_file_filter_keep_file(self, new_dir, partitions):
         fileset = filesets.Fileset(["dir1/file3"])
         files, dirs = filesets.migratable_filesets(
-            fileset, self._destdir, "default", "default" if partitions else None
+            fileset, self._destdir, "default", self._partition()
         )
         part_handler._apply_file_filter(
             filter_files=files, filter_dirs=dirs, destdir=self._destdir
@@ -1386,10 +1426,11 @@ class TestHelpers:
         [
             (
                 {},
-                {None: {"a": Path("a")}},
-                {None: {"b": Path("b")}},
+                {"default": {"a": Path("a")}},
+                {"default": {"b": Path("b")}},
                 {
-                    None: MigrationState(
+                    "default": MigrationState(
+                        partition="default",
                         files={Path("a")},
                         directories={Path("b")},
                     )

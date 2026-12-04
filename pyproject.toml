@@ -74,7 +74,6 @@ docs-sphinx-stack = [
   "canonical-sphinx~=0.6",
   "myst-parser~=4.0",
   "packaging~=26.1",
-  "rst2html>=2020.7.4",
   "sphinx-autobuild>=2024.10.3",
   # "sphinx-config-options~=0.1",
   # "sphinx-contributor-listing~=0.1",
@@ -102,6 +101,7 @@ lint = [
 ]
 tics = ["flake8", "pylint"]
 types = [
+  "tomli",  # ty can't find tomli in python>3.11 environments
   "types-Pillow",
   "types-PyYAML",
   "types-Pygments",  # Type checking
@@ -316,6 +316,9 @@ classmethod-decorators = ["pydantic.validator", "pydantic.root_validator"]
 
 # NOTE: Do not merge starbase's auto-find here, as we are intentionally adding two
 # packages using this manual description.
+[tool.setuptools.package-data]
+"craft_parts" = ["**/*.sh", "overlays/*.conf"]
+
 [tool.setuptools.package-dir]
 "craft_parts" = "craft_parts"
 "craft_parts_docs" = "docs/common"
