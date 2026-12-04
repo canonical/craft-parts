@@ -317,7 +317,7 @@ classmethod-decorators = ["pydantic.validator", "pydantic.root_validator"]
 # NOTE: Do not merge starbase's auto-find here, as we are intentionally adding two
 # packages using this manual description.
 [tool.setuptools.package-data]
-"craft_parts" = ["**/*.sh"]
+"craft_parts" = ["**/*.sh", "overlays/*.conf"]
 
 [tool.setuptools.package-dir]
 "craft_parts" = "craft_parts"
