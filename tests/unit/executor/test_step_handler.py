@@ -580,6 +580,83 @@ class TestStepHandlerRunScriptlet:
         assert pcontents.files == {Path("staged.txt")}
         assert pcontents.backstage_files == {Path("back.txt")}
 
+    def test_run_scriptlet_override_stage_ignores_directories(self, new_dir, mocker):
+        """Tracked files that were replaced by directories are dropped."""
+        sh = _step_handler_for_step(
+            Step.STAGE,
+            cache_dir=new_dir,
+            part_info=self._part_info,
+            part=self._part,
+            dirs=self._dirs,
+            partitions=self._dirs.partitions,
+        )
+        partition = self._part.default_partition
+        stage_dir = self._dirs.get_stage_dir(partition)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        (stage_dir / "keep.txt").touch()
+        (stage_dir / "now-a-dir").mkdir()
+
+        backstage_dir = self._part.backstage_dir
+        backstage_dir.mkdir(parents=True, exist_ok=True)
+        (backstage_dir / "back.txt").touch()
+        (backstage_dir / "back-now-a-dir").mkdir()
+
+        mock_contents = StepContents(partitions=self._dirs.partitions, stage=True)
+        mock_contents.partitions_contents[partition] = StagePartitionContents(
+            files={Path("keep.txt"), Path("now-a-dir")},
+            backstage_files={Path("back.txt"), Path("back-now-a-dir")},
+        )
+        mocker.patch.object(sh, "_builtin_stage", return_value=mock_contents)
+
+        result = sh.run_scriptlet(
+            "craftctl default",
+            scriptlet_name="override-stage",
+            step=Step.STAGE,
+            work_dir=stage_dir,
+        )
+        pcontents = result.partitions_contents[partition]
+        assert isinstance(pcontents, StagePartitionContents)
+        assert pcontents.files == {Path("keep.txt")}
+        assert pcontents.backstage_files == {Path("back.txt")}
+
+    def test_run_scriptlet_does_not_keep_previous_contents(self, new_dir, mocker):
+        """Contents from one run_scriptlet() call don't leak into the next."""
+        sh = _step_handler_for_step(
+            Step.PRIME,
+            cache_dir=new_dir,
+            part_info=self._part_info,
+            part=self._part,
+            dirs=self._dirs,
+            partitions=self._dirs.partitions,
+        )
+        partition = self._part.default_partition
+        prime_dir = self._dirs.get_prime_dir(partition)
+        prime_dir.mkdir(parents=True, exist_ok=True)
+        (prime_dir / "first.txt").touch()
+        (prime_dir / "second.txt").touch()
+
+        def contents_for(filename: str) -> StepContents:
+            contents = StepContents(partitions=self._dirs.partitions)
+            contents.partitions_contents[partition] = StepPartitionContents(
+                files={Path(filename)}
+            )
+            return contents
+
+        mocker.patch.object(
+            sh,
+            "_builtin_prime",
+            side_effect=[contents_for("first.txt"), contents_for("second.txt")],
+        )
+
+        for expected in ("first.txt", "second.txt"):
+            result = sh.run_scriptlet(
+                "craftctl default",
+                scriptlet_name="override-prime",
+                step=Step.PRIME,
+                work_dir=prime_dir,
+            )
+            assert result.partitions_contents[partition].files == {Path(expected)}
+
 
 class OverlayChrootPlugin(plugins.Plugin):
     """A test plugin with overlay chroot commands."""

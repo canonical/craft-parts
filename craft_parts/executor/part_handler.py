@@ -627,10 +627,7 @@ class PartHandler:
 
         default_partition = self._part_info.default_partition or DEFAULT_PARTITION
         default_contents = cast(
-            StagePartitionContents,
-            contents.partitions_contents.get(
-                default_partition, StagePartitionContents()
-            ),
+            StagePartitionContents, contents.partitions_contents[default_partition]
         )
 
         return states.StageState(
@@ -671,9 +668,7 @@ class PartHandler:
         )
 
         default_partition = self._part_info.default_partition or DEFAULT_PARTITION
-        default_contents = contents.partitions_contents.get(
-            default_partition, StepPartitionContents()
-        )
+        default_contents = contents.partitions_contents[default_partition]
 
         primed_stage_packages: set[str]
         if (

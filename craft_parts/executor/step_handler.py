@@ -363,7 +363,13 @@ class StepHandler:
         :param scriptlet_name: the name of the scriptlet.
         :param step: the step this scriptlet belongs to.
         :param work_dir: the directory where the script will be executed.
+
+        :return: the contents migrated by ``craftctl default`` calls in the scriptlet.
         """
+        self._scriptlet_contents = StepContents(
+            partitions=self._partitions, stage=step == Step.STAGE
+        )
+
         if step == Step.OVERLAY and scriptlet_name != "overlay-script":
             # override-overlay runs in chroot where craftctl binary is
             # unavailable; use the bash function injection approach
@@ -703,7 +709,7 @@ class StepHandler:
             existing_files = {
                 f
                 for f in pcontents.files
-                if (destdir / f).is_symlink() or (destdir / f).exists()
+                if (destdir / f).is_symlink() or (destdir / f).is_file()
             }
             existing_dirs = {
                 d
@@ -716,7 +722,7 @@ class StepHandler:
                 existing_backstage_files = {
                     f
                     for f in pcontents.backstage_files
-                    if (backstage_dir / f).is_symlink() or (backstage_dir / f).exists()
+                    if (backstage_dir / f).is_symlink() or (backstage_dir / f).is_file()
                 }
                 existing_backstage_dirs = {
                     d
