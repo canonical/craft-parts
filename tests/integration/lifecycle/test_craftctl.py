@@ -940,3 +940,158 @@ def test_craftctl_override_without_default_aliased_partitions(
     assert prime_state is not None
     assert prime_state.partition == "alpha"
     assert prime_state.files == set()
+
+
+def test_craftctl_default_called_multiple_times(new_dir, mocker):
+    mocker.patch("craft_parts.lifecycle_manager._ensure_overlay_supported")
+    mocker.patch("craft_parts.overlays.OverlayManager.refresh_packages_list")
+    mocker.patch("craft_parts.utils.os_utils.get_system_info", return_value="Linux")
+
+    parts_yaml = textwrap.dedent(
+        """\
+        parts:
+          foo:
+            plugin: nil
+            override-build: |
+              : > "$CRAFT_PART_INSTALL/first.txt"
+              craftctl default
+            override-stage: |
+              craftctl default
+              /bin/rm "$CRAFT_PART_INSTALL/first.txt"
+              : > "$CRAFT_PART_INSTALL/second.txt"
+              craftctl default
+        """
+    )
+    parts = yaml.safe_load(parts_yaml)
+
+    lf = craft_parts.LifecycleManager(
+        parts,
+        application_name="test_ctl_multiple",
+        cache_dir=new_dir,
+        base_layer_dir=new_dir,
+        base_layer_hash=b"hash",
+    )
+
+    actions = lf.plan(Step.STAGE)
+    with lf.action_executor() as ctx:
+        ctx.execute(actions)
+
+    # The second call only migrates second.txt (first.txt is gone from the
+    # install dir), but the files from the first call are still staged.
+    part = Part("foo", parts["parts"]["foo"])
+    stage_state = states.load_step_state(part, Step.STAGE)
+    assert stage_state is not None
+    assert stage_state.files == {Path("first.txt"), Path("second.txt")}
+
+
+def test_craftctl_default_stage_deleted_files(new_dir, mocker):
+    mocker.patch("craft_parts.lifecycle_manager._ensure_overlay_supported")
+    mocker.patch("craft_parts.overlays.OverlayManager.refresh_packages_list")
+    mocker.patch("craft_parts.utils.os_utils.get_system_info", return_value="Linux")
+
+    parts_yaml = textwrap.dedent(
+        """\
+        parts:
+          foo:
+            plugin: nil
+            override-build: |
+              : > "$CRAFT_PART_INSTALL/keep.txt"
+              : > "$CRAFT_PART_INSTALL/gone.txt"
+              mkdir "$CRAFT_PART_INSTALL/keep-dir" "$CRAFT_PART_INSTALL/gone-dir"
+              : > "$CRAFT_PART_INSTALL/../export/keep.bs"
+              : > "$CRAFT_PART_INSTALL/../export/gone.bs"
+              craftctl default
+            override-stage: |
+              craftctl default
+              /bin/rm "$CRAFT_STAGE/gone.txt"
+              /bin/rmdir "$CRAFT_STAGE/gone-dir"
+              /bin/rm "$CRAFT_STAGE/../backstage/gone.bs"
+        """
+    )
+    parts = yaml.safe_load(parts_yaml)
+
+    lf = craft_parts.LifecycleManager(
+        parts,
+        application_name="test_ctl_stage_deleted",
+        cache_dir=new_dir,
+        base_layer_dir=new_dir,
+        base_layer_hash=b"hash",
+    )
+
+    actions = lf.plan(Step.STAGE)
+    with lf.action_executor() as ctx:
+        ctx.execute(actions)
+
+    assert Path("stage/keep.txt").exists()
+    assert not Path("stage/gone.txt").exists()
+    assert Path("backstage/keep.bs").exists()
+    assert not Path("backstage/gone.bs").exists()
+
+    part = Part("foo", parts["parts"]["foo"])
+    stage_state = states.load_step_state(part, Step.STAGE)
+    assert isinstance(stage_state, states.StageState)
+    assert stage_state.files == {Path("keep.txt")}
+    assert stage_state.directories == {Path("keep-dir")}
+    assert stage_state.backstage_files == {Path("keep.bs")}
+
+    # Cleaning must not trip over the files deleted by the scriptlet.
+    lf.clean(Step.STAGE, part_names=["foo"])
+    assert not Path("stage/keep.txt").exists()
+    assert not Path("backstage/keep.bs").exists()
+
+
+def test_craftctl_default_non_default_partition(
+    new_dir, mocker, enable_partitions_feature
+):
+    mocker.patch("craft_parts.lifecycle_manager._ensure_overlay_supported")
+    mocker.patch("craft_parts.overlays.OverlayManager.refresh_packages_list")
+    mocker.patch("craft_parts.utils.os_utils.get_system_info", return_value="Linux")
+
+    parts_yaml = textwrap.dedent(
+        """\
+        parts:
+          foo:
+            plugin: nil
+            override-build: |
+              : > "$CRAFT_PART_INSTALL/alpha.txt"
+              : > "$CRAFT_PART_INSTALL/beta1.txt"
+              : > "$CRAFT_PART_INSTALL/beta2.txt"
+              craftctl default
+            organize:
+              beta1.txt: (beta)/beta1.txt
+              beta2.txt: (beta)/beta2.txt
+            override-stage: |
+              craftctl default
+            override-prime: |
+              craftctl default
+              /bin/rm "$CRAFT_PRIME/../partitions/beta/prime/beta2.txt"
+        """
+    )
+    parts = yaml.safe_load(parts_yaml)
+
+    lf = craft_parts.LifecycleManager(
+        parts,
+        application_name="test_ctl_beta",
+        cache_dir=new_dir,
+        base_layer_dir=new_dir,
+        base_layer_hash=b"hash",
+        partitions=["default", "beta"],
+    )
+
+    actions = lf.plan(Step.PRIME)
+    with lf.action_executor() as ctx:
+        ctx.execute(actions)
+
+    part = Part("foo", parts["parts"]["foo"], partitions=["default", "beta"])
+    stage_state = states.load_step_state(part, Step.STAGE)
+    assert stage_state is not None
+    assert stage_state.files == {Path("alpha.txt")}
+    assert stage_state.partitions_contents["beta"].files == {
+        Path("beta1.txt"),
+        Path("beta2.txt"),
+    }
+
+    prime_state = states.load_step_state(part, Step.PRIME)
+    assert prime_state is not None
+    assert prime_state.files == {Path("alpha.txt")}
+    assert prime_state.partitions_contents["beta"].files == {Path("beta1.txt")}
