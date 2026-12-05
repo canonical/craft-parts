@@ -33,7 +33,7 @@ from .reports import Dependency, DirtyReport, OutdatedReport
 from .states import PullState, StepState, get_step_state_path, load_step_state
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
     from craft_parts.parts import Part
     from craft_parts.sources import SourceHandler
@@ -245,7 +245,7 @@ class StateManager:
         self._dirty_report_cache.pop((part.name, step), None)
 
     @contextmanager
-    def cache_source_outdated(self) -> Iterator[None]:
+    def cache_source_outdated(self) -> Generator[None, None, None]:
         """Check sources afresh for each lifecycle plan."""
         self._source_outdated_cache.clear()
         try:
