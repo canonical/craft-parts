@@ -205,9 +205,7 @@ class StateManager:
         self._part_list = part_list
         self._ignore_outdated = ignore_outdated
         self._source_handler_cache: dict[str, SourceHandler | None] = {}
-        self._source_outdated_cache: (
-            dict[tuple[str, int], OutdatedReport | None] | None
-        ) = None
+        self._source_outdated_cache: dict[tuple[str, int], OutdatedReport | None] = {}
         self._dirty_report_cache: dict[tuple[str, Step], DirtyReport | None] = {}
 
         part_step_list = _sort_steps_by_state_timestamp(part_list)
@@ -248,16 +246,12 @@ class StateManager:
 
     @contextmanager
     def cache_source_outdated(self) -> Iterator[None]:
-        """Cache source checks for the duration of a lifecycle plan."""
-        if self._source_outdated_cache is not None:
-            yield
-            return
-
-        self._source_outdated_cache = {}
+        """Check sources afresh for each lifecycle plan."""
+        self._source_outdated_cache.clear()
         try:
             yield
         finally:
-            self._source_outdated_cache = None
+            self._source_outdated_cache.clear()
 
     def has_step_run(self, part: Part, step: Step) -> bool:
         """Determine if a given step of a given part has already run.
@@ -365,10 +359,10 @@ class StateManager:
     def _check_source_outdated(
         self, part: Part, stw: _StateWrapper
     ) -> OutdatedReport | None:
-        """Check source state, caching results only within a planning scope."""
+        """Check source state, caching results until the current plan ends."""
         cache_key = (part.name, stw.serial)
         cache = self._source_outdated_cache
-        if cache is not None and cache_key in cache:
+        if cache_key in cache:
             return self._copy_outdated_report(cache[cache_key])
 
         if part.name in self._source_handler_cache:
@@ -396,8 +390,7 @@ class StateManager:
             except sources.errors.SourceUpdateUnsupported:
                 pass
 
-        if cache is not None:
-            cache[cache_key] = self._copy_outdated_report(report)
+        cache[cache_key] = self._copy_outdated_report(report)
         return report
 
     @staticmethod

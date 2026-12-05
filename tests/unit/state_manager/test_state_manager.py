@@ -447,7 +447,7 @@ class TestStepOutdated:
         report = sm.check_if_outdated(p1, Step.PULL)
         assert report is not None
         assert report.reason() == "source changed"
-        assert source_checks == 2
+        assert source_checks == 1
 
         # and we updated it!
         sm._state_db.rewrap(part_name="p1", step=Step.PULL, step_updated=True)
@@ -472,7 +472,7 @@ class TestStepOutdated:
             report = sm.check_if_outdated(p1, step)
             assert report is None
 
-    def test_source_outdated_cache_is_scoped_to_planning(self, new_dir, monkeypatch):
+    def test_source_outdated_cache_is_reset_per_planning(self, new_dir, monkeypatch):
         info = ProjectInfo(application_name="test", cache_dir=new_dir)
         p1 = Part("p1", {"source": "subdir"})
         Path("subdir").mkdir()
@@ -491,13 +491,19 @@ class TestStepOutdated:
 
         monkeypatch.setattr(LocalSource, "check_if_outdated", count_source_checks)
         sm = StateManager(project_info=info, part_list=[p1])
-
-        assert sm.check_if_outdated(p1, Step.PULL) is None
         state_mtime = Path("parts/p1/state/pull").stat().st_mtime_ns
-        os.utime(
-            Path("subdir/foo"),
-            ns=(state_mtime + 1_000_000_000, state_mtime + 1_000_000_000),
-        )
+
+        with sm.cache_source_outdated():
+            assert sm.check_if_outdated(p1, Step.PULL) is None
+            os.utime(
+                Path("subdir/foo"),
+                ns=(state_mtime + 1_000_000_000, state_mtime + 1_000_000_000),
+            )
+            # The result is reused for the rest of the plan.
+            assert sm.check_if_outdated(p1, Step.PULL) is None
+            assert source_checks == 1
+
+        # The cache is discarded when the plan ends.
         report = sm.check_if_outdated(p1, Step.PULL)
         assert report is not None
         assert report.source_modified
@@ -508,23 +514,17 @@ class TestStepOutdated:
             ns=(state_mtime - 1_000_000_000, state_mtime - 1_000_000_000),
         )
         with sm.cache_source_outdated():
-            assert sm.check_if_outdated(p1, Step.PULL) is None
+            # A new plan starts with a fresh check.
             assert sm.check_if_outdated(p1, Step.PULL) is None
             assert source_checks == 3
-
-        assert sm.check_if_outdated(p1, Step.PULL) is None
-        assert source_checks == 4
-
-        with sm.cache_source_outdated():
-            assert sm.check_if_outdated(p1, Step.PULL) is None
-            assert source_checks == 5
+            # A new pull state is checked again.
             sm.set_state(
                 p1,
                 Step.PULL,
                 state=states.PullState(part_properties=p1.spec.marshal()),
             )
             assert sm.check_if_outdated(p1, Step.PULL) is None
-            assert source_checks == 6
+            assert source_checks == 4
 
     def test_cached_source_outdated_reports_are_copied(self, new_dir, monkeypatch):
         info = ProjectInfo(application_name="test", cache_dir=new_dir)
