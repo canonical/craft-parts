@@ -9,10 +9,22 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow = "1.0.104"
+filetime = "0.2.30"
+globset = "0.4.22"
+nix = "0.32.0"
 pyo3 = { workspace = true }
+serde = "1.0.229"
+serde_derive = "1.0.229"
+serde_json = "1.0.157"
+serde_yaml = "0.9.34"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+walkdir = "3.0.0"
 
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }
+rstest = "0.29.1"
+tempfile = "3.27.0"
 
 [workspace.dependencies]
 # pyo3 is always needed, but tests additionally need the "auto-initialize" feature.
