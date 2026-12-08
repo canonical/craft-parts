@@ -47,6 +47,11 @@ New features:
   leads out of the project directory, as these may not exist in a managed
   build environment.
 
+Bug fixes:
+
+- ``craftctl set`` and ``craftctl get`` no longer abort the lifecycle when the
+  value is longer than about 1 KB (#1856).
+
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 
 
