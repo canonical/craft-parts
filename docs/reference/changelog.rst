@@ -26,9 +26,9 @@ Changelog
 
 Bug fixes:
 
-- Stop apt from warning that stage packages are downloaded outside its sandbox
-  when the ``_apt`` user can't write to the download cache. In that case, stage
-  packages are now downloaded as root on purpose.
+- Stop APT from warning that stage packages are downloaded outside its sandbox
+  when the ``_apt`` user can't write to the download cache. Stage packages are now
+  downloaded as root in these cases.
 
 For a complete list of commits, check out the `2.38.4`_ release on GitHub.
 
