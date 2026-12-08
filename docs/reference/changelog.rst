@@ -21,7 +21,7 @@ Changelog
 
 .. _release-2.38.4:
 
-2.38.4 (unreleased)
+2.38.4 (2026-12-08)
 -------------------
 
 Bug fixes:
