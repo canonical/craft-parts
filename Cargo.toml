@@ -11,7 +11,9 @@ crate-type = ["cdylib", "rlib"]
 anyhow = "1.0.104"
 filetime = "0.2.30"
 globset = "0.4.22"
-nix = "0.32.0"
+# Feature set for the lifecycle port's needs (file ops, mount/chroot, process,
+# user id lookups); nix's default features are empty.
+nix = { version = "0.32.0", features = ["fs", "mount", "process", "user", "signal"] }
 pyo3 = { workspace = true }
 serde = "1.0.229"
 serde_derive = "1.0.229"
