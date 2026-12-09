@@ -6,8 +6,10 @@
 use pyo3::prelude::*;
 
 pub mod actions;
+pub mod backend;
 pub mod collisions;
 mod errors;
+pub mod executor;
 pub mod file_utils;
 pub mod filesets;
 pub mod glob;

@@ -1,0 +1,296 @@
+//! The lifecycle execution backend trait.
+//!
+//! Mirrors the plan's `LifecycleBackend` contract: the single surface
+//! through which the Rust executor calls Python plugin/source/callback
+//! code. All operations that need live Python objects (plugin commands,
+//! source pulls, package operations, callbacks) route through this trait.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::actions::ActionProperties;
+use crate::lifecycle_error::PartsError;
+use crate::steps::Step;
+
+/// A callback invoked for each step's pre/post hooks and scriptlets.
+pub enum StepOutcome {
+    /// Continue normally.
+    Continue,
+}
+
+/// The operations the executor needs from the host application.
+///
+/// Every method corresponds to a Python-side callback in the plan's
+/// `LifecycleBackend` contract. Implementations may be Python objects
+/// reached through the PyO3 bridge or test doubles.
+pub trait LifecycleBackend {
+    // -- plugin and source queries (precomputed in the snapshot where
+    //    possible; these are the ones needing live objects) --
+
+    /// The part's build commands (plugin get_build_commands).
+    fn get_build_commands(&self, part_name: &str) -> Result<Vec<String>, PartsError>;
+    /// The part's build environment (plugin get_build_environment).
+    fn get_build_environment(
+        &self,
+        part_name: &str,
+    ) -> Result<BTreeMap<String, String>, PartsError>;
+    /// The part's build packages (plugin + spec, consolidated).
+    fn get_build_packages(&self, part_name: &str) -> Result<Vec<String>, PartsError>;
+    /// The part's build snaps.
+    fn get_build_snaps(&self, part_name: &str) -> Result<Vec<String>, PartsError>;
+    /// Additional plugin properties relevant to dirty checks.
+    fn plugin_get_build_properties(&self, part_name: &str) -> Result<Vec<String>, PartsError>;
+    fn plugin_get_pull_properties(&self, part_name: &str) -> Result<Vec<String>, PartsError>;
+    /// Pass action properties (changed files) to the plugin.
+    fn set_action_properties(
+        &self,
+        part_name: &str,
+        properties: &ActionProperties,
+    ) -> Result<(), PartsError>;
+
+    // -- source operations --
+
+    /// Pull the part's source.
+    fn source_pull(&self, part_name: &str) -> Result<(), PartsError>;
+    /// Run the source update.
+    fn source_update(&self, part_name: &str, state_file: &Path) -> Result<(), PartsError>;
+
+    // -- callbacks --
+
+    fn run_prologue(&self) -> Result<(), PartsError>;
+    fn run_epilogue(&self) -> Result<(), PartsError>;
+    fn run_pre_step(&self, part_name: &str, step: Step) -> Result<(), PartsError>;
+    fn run_post_step(&self, part_name: &str, step: Step) -> Result<(), PartsError>;
+    fn run_step_callback(&self, part_name: &str, step: Step) -> Result<(), PartsError>;
+
+    // -- packages and OS services --
+
+    fn fetch_stage_packages(&self, part_name: &str) -> Result<Option<Vec<String>>, PartsError>;
+    fn fetch_stage_snaps(&self, part_name: &str) -> Result<Option<Vec<String>>, PartsError>;
+    fn install_packages(&self, package_names: &[String]) -> Result<(), PartsError>;
+    fn install_build_snaps(&self, snaps: &[String]) -> Result<(), PartsError>;
+    fn get_installed_packages(&self) -> Result<Vec<String>, PartsError>;
+    fn get_installed_snaps(&self) -> Result<Vec<String>, PartsError>;
+    fn get_system_info(&self) -> Result<String, PartsError>;
+
+    // -- environment generation and scriptlets --
+
+    /// Generate the step environment text (environment.sh content).
+    fn generate_step_environment(
+        &self,
+        part_name: &str,
+        step: Step,
+        extra_env: &BTreeMap<String, String>,
+    ) -> Result<String, PartsError>;
+    /// Run a scriptlet (user override) for the step.
+    fn run_scriptlet(
+        &self,
+        part_name: &str,
+        script: &str,
+        scriptlet_name: &str,
+        work_dir: &Path,
+    ) -> Result<(), PartsError>;
+    /// Get the step's scriptlet contents (override), if any.
+    fn get_scriptlet(&self, part_name: &str, step: Step) -> Result<Option<String>, PartsError>;
+    /// Run the package-manager command to unpack stage packages.
+    fn unpack_stage_packages(&self, part_name: &str) -> Result<(), PartsError>;
+    /// Read the origin stage package xattr for a primed file.
+    fn read_origin_stage_package(&self, path: &Path) -> Result<Option<String>, PartsError>;
+    /// Merge a skipped action's project vars into the live project info.
+    fn update_project_vars(
+        &self,
+        part_name: &str,
+        project_vars: &crate::project_vars::ProjectVarInfo,
+    ) -> Result<(), PartsError>;
+}
+
+/// A no-op backend for pure-planning tests: every operation is stubbed
+/// with empty behavior, so executor control flow can be exercised
+/// without Python.
+pub struct NullBackend;
+
+impl LifecycleBackend for NullBackend {
+    fn get_build_commands(&self, _part_name: &str) -> Result<Vec<String>, PartsError> {
+        Ok(vec![])
+    }
+    fn get_build_environment(
+        &self,
+        _part_name: &str,
+    ) -> Result<BTreeMap<String, String>, PartsError> {
+        Ok(Default::default())
+    }
+    fn get_build_packages(&self, _part_name: &str) -> Result<Vec<String>, PartsError> {
+        Ok(vec![])
+    }
+    fn get_build_snaps(&self, _part_name: &str) -> Result<Vec<String>, PartsError> {
+        Ok(vec![])
+    }
+    fn plugin_get_build_properties(&self, _part_name: &str) -> Result<Vec<String>, PartsError> {
+        Ok(vec![])
+    }
+    fn plugin_get_pull_properties(&self, _part_name: &str) -> Result<Vec<String>, PartsError> {
+        Ok(vec![])
+    }
+    fn set_action_properties(
+        &self,
+        _part_name: &str,
+        _properties: &ActionProperties,
+    ) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn source_pull(&self, _part_name: &str) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn source_update(&self, _part_name: &str, _state_file: &Path) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn run_prologue(&self) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn run_epilogue(&self) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn run_pre_step(&self, _part_name: &str, _step: Step) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn run_post_step(&self, _part_name: &str, _step: Step) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn run_step_callback(&self, _part_name: &str, _step: Step) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn fetch_stage_packages(&self, _part_name: &str) -> Result<Option<Vec<String>>, PartsError> {
+        Ok(None)
+    }
+    fn fetch_stage_snaps(&self, _part_name: &str) -> Result<Option<Vec<String>>, PartsError> {
+        Ok(None)
+    }
+    fn install_packages(&self, _package_names: &[String]) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn install_build_snaps(&self, _snaps: &[String]) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn get_installed_packages(&self) -> Result<Vec<String>, PartsError> {
+        Ok(vec![])
+    }
+    fn get_installed_snaps(&self) -> Result<Vec<String>, PartsError> {
+        Ok(vec![])
+    }
+    fn get_system_info(&self) -> Result<String, PartsError> {
+        Ok("unknown".to_string())
+    }
+    fn generate_step_environment(
+        &self,
+        _part_name: &str,
+        _step: Step,
+        _extra_env: &BTreeMap<String, String>,
+    ) -> Result<String, PartsError> {
+        Ok(String::new())
+    }
+    fn run_scriptlet(
+        &self,
+        _part_name: &str,
+        _script: &str,
+        _scriptlet_name: &str,
+        _work_dir: &Path,
+    ) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn get_scriptlet(&self, _part_name: &str, _step: Step) -> Result<Option<String>, PartsError> {
+        Ok(None)
+    }
+    fn unpack_stage_packages(&self, _part_name: &str) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn read_origin_stage_package(&self, _path: &Path) -> Result<Option<String>, PartsError> {
+        Ok(None)
+    }
+    fn update_project_vars(
+        &self,
+        _part_name: &str,
+        _project_vars: &crate::project_vars::ProjectVarInfo,
+    ) -> Result<(), PartsError> {
+        Ok(())
+    }
+}
+
+/// The per-part directory layout the executor operates on.
+#[derive(Debug, Clone)]
+pub struct PartDirs {
+    pub default_partition: String,
+    pub part_src_dir: PathBuf,
+    pub part_build_dir: PathBuf,
+    pub part_export_dir: PathBuf,
+    pub part_install_dirs: BTreeMap<String, PathBuf>,
+    pub part_layer_dirs: BTreeMap<String, PathBuf>,
+    pub part_state_dir: PathBuf,
+    pub part_packages_dir: PathBuf,
+    pub part_snaps_dir: PathBuf,
+    pub part_run_dir: PathBuf,
+    pub stage_dirs: BTreeMap<String, PathBuf>,
+    pub prime_dirs: BTreeMap<String, PathBuf>,
+    pub overlay_dirs: BTreeMap<String, PathBuf>,
+    pub backstage_dir: PathBuf,
+}
+
+impl PartDirs {
+    /// The default partition's install dir (Python `part_install_dir`).
+    pub fn default_install_dir(&self) -> Option<&Path> {
+        self.part_install_dirs.values().next().map(|p| p.as_path())
+    }
+    /// Derive the standard part directory layout from a work dir, per
+    /// the parts' directory projections: the default (first) partition
+    /// maps to the top-level work dir, others to partitions/<name>/;
+    /// install/layer dirs include the parts/<name> segment (mirrors
+    /// get_partition_dir_map with suffix "parts/<name>/install").
+    pub fn for_part(work_dir: &Path, part_name: &str, partitions: &[String]) -> PartDirs {
+        let part_dir = work_dir.join("parts").join(part_name);
+        let mut part_install_dirs = BTreeMap::new();
+        let mut stage_dirs = BTreeMap::new();
+        let mut prime_dirs = BTreeMap::new();
+        let mut overlay_dirs = BTreeMap::new();
+        let mut part_layer_dirs = BTreeMap::new();
+        let partitions = if partitions.is_empty() {
+            vec!["default".to_string()]
+        } else {
+            partitions.to_vec()
+        };
+        for (index, partition) in partitions.iter().enumerate() {
+            let base = if index == 0 {
+                work_dir.to_path_buf()
+            } else {
+                work_dir.join("partitions").join(partition)
+            };
+            // Mirrors Part.part_install_dirs: suffix parts/<name>/install.
+            part_install_dirs.insert(
+                partition.clone(),
+                base.join("parts").join(part_name).join("install"),
+            );
+            part_layer_dirs.insert(
+                partition.clone(),
+                base.join("parts").join(part_name).join("layer"),
+            );
+            stage_dirs.insert(partition.clone(), base.join("stage"));
+            prime_dirs.insert(partition.clone(), base.join("prime"));
+            overlay_dirs.insert(partition.clone(), base.join("overlay"));
+        }
+        let default_partition = partitions[0].clone();
+        PartDirs {
+            default_partition: default_partition.clone(),
+            part_src_dir: part_dir.join("src"),
+            part_build_dir: part_dir.join("build"),
+            part_export_dir: part_dir.join("export"),
+            part_install_dirs,
+            part_layer_dirs,
+            part_state_dir: part_dir.join("state"),
+            part_packages_dir: part_dir.join("stage_packages"),
+            part_snaps_dir: part_dir.join("stage_snaps"),
+            part_run_dir: part_dir.join("run"),
+            stage_dirs,
+            prime_dirs,
+            overlay_dirs,
+            backstage_dir: part_dir.join("backstage"),
+        }
+    }
+}

@@ -26,6 +26,8 @@ pub enum PartsError {
     Organize { part_name: String, message: String },
     /// Sort-parts failure carrying the dependency-cycle error.
     SortParts(#[allow(dead_code)] Box<PartsError>),
+    /// An invalid action request (Python: `errors.InvalidAction`).
+    InvalidAction { message: String },
     /// Conflicting files between two parts (Python: `errors.PartFilesConflict`).
     PartFilesConflict {
         part_name: String,
@@ -62,6 +64,7 @@ impl PartsError {
             PartsError::CopyIo { .. } | PartsError::CopyLink { .. } => "OSError",
             PartsError::Organize { .. } => "FileOrganizeError",
             PartsError::SortParts(_) => "PartDependencyCycle",
+            PartsError::InvalidAction { .. } => "InvalidAction",
             PartsError::PartFilesConflict { .. } => "PartFilesConflict",
             PartsError::OverlayStageConflict { .. } => "OverlayStageConflict",
         }
@@ -80,6 +83,7 @@ impl PartsError {
                 format!("Failed to organize part {part_name:?}: {message}.")
             }
             PartsError::SortParts(_) => "A circular dependency chain was detected.".to_string(),
+            PartsError::InvalidAction { message } => message.clone(),
             PartsError::PartFilesConflict {
                 part_name,
                 other_part_name,
@@ -114,6 +118,7 @@ impl PartsError {
             | PartsError::Organize { .. }
             | PartsError::PartFilesConflict { .. }
             | PartsError::OverlayStageConflict { .. }
+            | PartsError::InvalidAction { .. }
             | PartsError::SortParts(_) => None,
         }
     }
@@ -132,6 +137,7 @@ impl PartsError {
             | PartsError::Organize { .. }
             | PartsError::PartFilesConflict { .. }
             | PartsError::OverlayStageConflict { .. }
+            | PartsError::InvalidAction { .. }
             | PartsError::SortParts(_) => None,
         }
     }
