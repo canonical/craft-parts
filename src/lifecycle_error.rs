@@ -14,6 +14,31 @@ pub enum PartsError {
     DependencyCycle { part_names: Option<Vec<String>> },
     /// An invalid fileset entry (Python: `errors.FilesetError`).
     Fileset { name: String, message: String },
+    /// Source file missing on copy (Python: `errors.CopyFileNotFound`).
+    FileCopyNotFound { message: String },
+    /// Tree copy precondition failure (Python: `errors.CopyTreeError`).
+    CopyTree { message: String },
+    /// I/O failure during a copy operation.
+    CopyIo { message: String },
+    /// Link failure surfaced from link_or_copy's fallback path.
+    CopyLink { message: String },
+    /// An organize failure (Python: `errors.FileOrganizeError`).
+    Organize { part_name: String, message: String },
+    /// Conflicting files between two parts (Python: `errors.PartFilesConflict`).
+    PartFilesConflict {
+        part_name: String,
+        other_part_name: String,
+        conflicting_files: Vec<String>,
+        partition: Option<String>,
+    },
+    /// Part content conflicting with the overlay
+    /// (Python: `errors.OverlayStageConflict`).
+    OverlayStageConflict {
+        part_name: String,
+        overlay_part_name: String,
+        conflicting_files: Vec<String>,
+        partition: Option<String>,
+    },
 }
 
 /// Type alias for readability at construction sites.
@@ -30,6 +55,12 @@ impl PartsError {
         match self {
             PartsError::DependencyCycle { .. } => "PartDependencyCycle",
             PartsError::Fileset { .. } => "FilesetError",
+            PartsError::FileCopyNotFound { .. } => "CopyFileNotFound",
+            PartsError::CopyTree { .. } => "CopyTreeError",
+            PartsError::CopyIo { .. } | PartsError::CopyLink { .. } => "OSError",
+            PartsError::Organize { .. } => "FileOrganizeError",
+            PartsError::PartFilesConflict { .. } => "PartFilesConflict",
+            PartsError::OverlayStageConflict { .. } => "OverlayStageConflict",
         }
     }
 
@@ -42,6 +73,26 @@ impl PartsError {
             PartsError::Fileset { name, .. } => {
                 format!("Error processing fileset {name:?}")
             }
+            PartsError::Organize { part_name, message } => {
+                format!("Failed to organize part {part_name:?}: {message}.")
+            }
+            PartsError::PartFilesConflict {
+                part_name,
+                other_part_name,
+                conflicting_files,
+                partition,
+            } => {
+                let _ = (other_part_name, conflicting_files, partition);
+                format!("Parts {part_name:?} and {other_part_name:?} have conflicting files")
+            }
+            PartsError::OverlayStageConflict { .. } => {
+                "Overlay content conflicting with part content".to_string()
+            }
+            PartsError::FileCopyNotFound { message } => {
+                format!("Failed to copy {message:?}: no such file or directory.")
+            }
+            PartsError::CopyTree { message } => message.clone(),
+            PartsError::CopyIo { message } | PartsError::CopyLink { message } => message.clone(),
         }
     }
 
@@ -52,6 +103,13 @@ impl PartsError {
                 .as_ref()
                 .map(|names| format!("Part processing order: {}", names.join(" -> "))),
             PartsError::Fileset { message, .. } => Some(message.clone()),
+            PartsError::FileCopyNotFound { .. }
+            | PartsError::CopyTree { .. }
+            | PartsError::CopyIo { .. }
+            | PartsError::CopyLink { .. }
+            | PartsError::Organize { .. }
+            | PartsError::PartFilesConflict { .. }
+            | PartsError::OverlayStageConflict { .. } => None,
         }
     }
 
@@ -62,6 +120,13 @@ impl PartsError {
                 Some("Review the parts definition to remove dependency cycles.".to_string())
             }
             PartsError::Fileset { .. } => None,
+            PartsError::FileCopyNotFound { .. }
+            | PartsError::CopyTree { .. }
+            | PartsError::CopyIo { .. }
+            | PartsError::CopyLink { .. }
+            | PartsError::Organize { .. }
+            | PartsError::PartFilesConflict { .. }
+            | PartsError::OverlayStageConflict { .. } => None,
         }
     }
 }

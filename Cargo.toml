@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 anyhow = "1.0.104"
 filetime = "0.2.30"
 globset = "0.4.22"
+libc = "0.2.191"
 # Feature set for the lifecycle port's needs (file ops, mount/chroot, process,
 # user id lookups); nix's default features are empty.
 nix = { version = "0.32.0", features = ["fs", "mount", "process", "user", "signal"] }
@@ -23,6 +24,7 @@ serde_yaml = "0.9.34"
 thiserror = "2.0.21"
 tracing = "0.1.44"
 walkdir = "3.0.0"
+xattr = "1.7.0"
 
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }

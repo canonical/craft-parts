@@ -6,10 +6,14 @@
 use pyo3::prelude::*;
 
 pub mod actions;
+pub mod collisions;
+mod errors;
+pub mod file_utils;
 pub mod filesets;
 pub mod glob;
-mod errors;
 pub mod lifecycle_error;
+pub mod migration;
+pub mod organize;
 pub mod partitions;
 pub mod permissions;
 pub mod planner_helpers;
