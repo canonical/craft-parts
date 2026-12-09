@@ -1,0 +1,23 @@
+dependency_paths: !!set
+  p1/stage: null
+  p2/stage: null
+directories: !!set {}
+files: !!set {}
+part_properties:
+  prime:
+  - '*'
+partition: null
+partitions_contents: {}
+primed_stage_packages: !!set
+  pkg1: null
+  pkg2: null
+project_options:
+  application_name: test
+  arch_triplet: x86_64-linux-gnu
+  project_vars:
+    version:
+      part_name: p1
+      updated: false
+      value: '1.0'
+  project_vars_part_name: null
+  target_arch: amd64

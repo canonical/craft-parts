@@ -5,8 +5,20 @@
 
 use pyo3::prelude::*;
 
+pub mod actions;
+pub mod filesets;
+pub mod glob;
 mod errors;
+pub mod lifecycle_error;
+pub mod partitions;
+pub mod permissions;
+pub mod planner_helpers;
+pub mod project_vars;
 mod register_submodules;
+pub mod state_codec_py;
+pub mod states;
+pub mod steps;
+pub mod yaml_emitter;
 
 #[pymodule(name = "_rs")]
 mod rs {
@@ -16,6 +28,9 @@ mod rs {
 
     #[pymodule_export]
     use crate::errors::errors;
+
+    #[pymodule_export]
+    use crate::state_codec_py::state_codec;
 
     #[pymodule_init]
     fn init(m: &Bound<'_, PyModule>) -> Result<()> {

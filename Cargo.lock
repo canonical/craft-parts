@@ -64,6 +64,7 @@ dependencies = [
  "globset",
  "nix",
  "pyo3",
+ "regex",
  "rstest",
  "serde",
  "serde_derive",

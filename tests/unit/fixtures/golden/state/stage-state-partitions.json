@@ -1,0 +1,28 @@
+{
+  "backstage_directories": [],
+  "backstage_files": [],
+  "directories": [],
+  "files": [],
+  "overlay_hash": null,
+  "part_properties": {
+    "stage": [
+      "-usr/docs"
+    ]
+  },
+  "partition": null,
+  "partitions_contents": {
+    "mypart": {
+      "directories": [],
+      "files": [
+        "x"
+      ]
+    }
+  },
+  "project_options": {
+    "application_name": "test",
+    "arch_triplet": "x86_64-linux-gnu",
+    "project_vars": {},
+    "project_vars_part_name": null,
+    "target_arch": "amd64"
+  }
+}

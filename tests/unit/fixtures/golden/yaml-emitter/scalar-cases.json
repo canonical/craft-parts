@@ -1,0 +1,11 @@
+{
+  "bool-likes": "- 'yes'\n- 'no'\n- 'on'\n- 'off'\n- 'true'\n- y\n- n\n- Y\n- 'null'\n",
+  "control-chars": "- \"a\\rb\"\n- \"a\\x7Fb\"\n",
+  "empty-string": "''\n",
+  "long-fold": "'word word word word word word word word word word word word word word word word word\n  word word word word word word word word word word word word word '\n",
+  "long-word": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n...\n",
+  "non-ascii": "- \"caf\\xE9\"\n- \"\\u65E5\\u672C\"\n- \"\\uFB01\"\n",
+  "numeric-strings": "- '0755'\n- '0x1f'\n- '1_000'\n- '+12'\n- '1.5e-3'\n- 1e3\n- '12'\n",
+  "special-indicators": "- '*'\n- -x\n- 'a: b'\n- '#x'\n- 'x #y'\n- '@x'\n- '!x'\n- '|x'\n- '>x'\n- '''x'\n- '\"x'\n- 'x:'\n- '---'\n- '...'\n- '~'\n",
+  "whitespace": "- ' lead'\n- 'trail '\n- \"tab\\there\"\n- 'line\n\n  break'\n- 'end\n\n  '\n"
+}

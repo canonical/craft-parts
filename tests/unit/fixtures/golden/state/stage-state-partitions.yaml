@@ -1,0 +1,20 @@
+backstage_directories: !!set {}
+backstage_files: !!set {}
+directories: !!set {}
+files: !!set {}
+overlay_hash: null
+part_properties:
+  stage:
+  - -usr/docs
+partition: null
+partitions_contents:
+  mypart:
+    directories: !!set {}
+    files: !!set
+      x: null
+project_options:
+  application_name: test
+  arch_triplet: x86_64-linux-gnu
+  project_vars: {}
+  project_vars_part_name: null
+  target_arch: amd64

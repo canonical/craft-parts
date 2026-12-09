@@ -1,0 +1,3 @@
+slices: !!set
+  base-files_base: null
+  bash_bins: null

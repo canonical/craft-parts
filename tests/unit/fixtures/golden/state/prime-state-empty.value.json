@@ -1,0 +1,24 @@
+{
+  "dependency_paths": {
+    "__set__": []
+  },
+  "directories": {
+    "__set__": []
+  },
+  "files": {
+    "__set__": []
+  },
+  "part_properties": {},
+  "partition": null,
+  "partitions_contents": {},
+  "primed_stage_packages": {
+    "__set__": []
+  },
+  "project_options": {
+    "application_name": "test",
+    "arch_triplet": "x86_64-linux-gnu",
+    "project_vars": {},
+    "project_vars_part_name": null,
+    "target_arch": "amd64"
+  }
+}

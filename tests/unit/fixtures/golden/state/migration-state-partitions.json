@@ -1,0 +1,20 @@
+{
+  "directories": [
+    "d1"
+  ],
+  "files": [
+    "f1",
+    "f2"
+  ],
+  "partition": "mypart",
+  "partitions_contents": {
+    "default": {
+      "directories": [
+        "gd"
+      ],
+      "files": [
+        "g"
+      ]
+    }
+  }
+}

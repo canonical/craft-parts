@@ -1,0 +1,6 @@
+{
+  "slices": [
+    "base-files_base",
+    "bash_bins"
+  ]
+}

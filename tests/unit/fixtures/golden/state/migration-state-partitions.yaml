@@ -1,0 +1,12 @@
+directories: !!set
+  d1: null
+files: !!set
+  f1: null
+  f2: null
+partition: mypart
+partitions_contents:
+  default:
+    directories: !!set
+      gd: null
+    files: !!set
+      g: null

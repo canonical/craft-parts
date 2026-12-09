@@ -329,6 +329,12 @@ classmethod-decorators = ["pydantic.validator", "pydantic.root_validator"]
   "I001",  # isort leaves init files alone by default, this makes ruff ignore them too.
   "F401",  # Allows unused imports in __init__ files.
 ]
+"tools/*.py" = [
+  "INP001",  # tools/ is a scripts directory, not an importable package.
+  "ANN401",  # Dev scripts handle arbitrary data structures (model dumps).
+  "PLR0911",  # Type-dispatching helpers read clearest with one branch per type.
+  "PLC0415",  # Lazy imports are required around the Features singleton.
+]
 "*.pyi" = [
   "PYI021",  # "No docstrings in stubs", but it's necessary for LSP hover docs.
 ]

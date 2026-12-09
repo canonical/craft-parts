@@ -1,0 +1,24 @@
+{
+  "directories": [
+    "layer/d"
+  ],
+  "files": [
+    "layer/1",
+    "layer/2"
+  ],
+  "part_properties": {
+    "overlay": [
+      "*"
+    ],
+    "overlay-script": "ls"
+  },
+  "partition": null,
+  "partitions_contents": {},
+  "project_options": {
+    "application_name": "test",
+    "arch_triplet": "x86_64-linux-gnu",
+    "project_vars": {},
+    "project_vars_part_name": null,
+    "target_arch": "amd64"
+  }
+}

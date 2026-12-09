@@ -1,0 +1,17 @@
+directories: !!set
+  layer/d: null
+files: !!set
+  layer/1: null
+  layer/2: null
+part_properties:
+  overlay:
+  - '*'
+  overlay-script: ls
+partition: null
+partitions_contents: {}
+project_options:
+  application_name: test
+  arch_triplet: x86_64-linux-gnu
+  project_vars: {}
+  project_vars_part_name: null
+  target_arch: amd64

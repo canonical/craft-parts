@@ -15,6 +15,7 @@ globset = "0.4.22"
 # user id lookups); nix's default features are empty.
 nix = { version = "0.32.0", features = ["fs", "mount", "process", "user", "signal"] }
 pyo3 = { workspace = true }
+regex = "1.13.2"
 serde = "1.0.229"
 serde_derive = "1.0.229"
 serde_json = "1.0.157"
@@ -26,6 +27,7 @@ walkdir = "3.0.0"
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }
 rstest = "0.29.1"
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 
 [workspace.dependencies]

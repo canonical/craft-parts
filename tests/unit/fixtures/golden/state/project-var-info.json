@@ -1,0 +1,14 @@
+{
+  "grp": {
+    "sub": {
+      "part-name": "p2",
+      "updated": false,
+      "value": null
+    }
+  },
+  "version": {
+    "part-name": "p1",
+    "updated": false,
+    "value": "1.0"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "directories": {
+    "__set__": [
+      "d1"
+    ]
+  },
+  "files": {
+    "__set__": [
+      "f1",
+      "f2"
+    ]
+  },
+  "partition": "mypart",
+  "partitions_contents": {
+    "default": {
+      "directories": {
+        "__set__": [
+          "gd"
+        ]
+      },
+      "files": {
+        "__set__": [
+          "g"
+        ]
+      }
+    }
+  }
+}

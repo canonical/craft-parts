@@ -1,0 +1,6 @@
+{
+  "empty": "files: !!set {}\n",
+  "single": "files: !!set\n  x: null\n",
+  "sorted": "files: !!set\n  a: null\n  b: null\n  c: null\n",
+  "special-keys": "files: !!set\n  '0755': null\n  a b: null\n  \"caf\\xE9\": null\n  x:y: null\n  'yes': null\n"
+}

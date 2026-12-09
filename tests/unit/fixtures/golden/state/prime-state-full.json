@@ -1,0 +1,32 @@
+{
+  "dependency_paths": [
+    "p1/stage",
+    "p2/stage"
+  ],
+  "directories": [],
+  "files": [],
+  "part_properties": {
+    "prime": [
+      "*"
+    ]
+  },
+  "partition": null,
+  "partitions_contents": {},
+  "primed_stage_packages": [
+    "pkg1",
+    "pkg2"
+  ],
+  "project_options": {
+    "application_name": "test",
+    "arch_triplet": "x86_64-linux-gnu",
+    "project_vars": {
+      "version": {
+        "part_name": "p1",
+        "updated": false,
+        "value": "1.0"
+      }
+    },
+    "project_vars_part_name": null,
+    "target_arch": "amd64"
+  }
+}

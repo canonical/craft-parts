@@ -1,0 +1,25 @@
+backstage_directories: !!set
+  bd: null
+backstage_files: !!set
+  bf: null
+directories: !!set
+  sub: null
+files: !!set
+  a/b/c: null
+  d: null
+overlay_hash: deadbeef
+part_properties:
+  stage:
+  - -usr/docs
+partition: null
+partitions_contents: {}
+project_options:
+  application_name: test
+  arch_triplet: x86_64-linux-gnu
+  project_vars:
+    version:
+      part_name: p1
+      updated: false
+      value: '1.0'
+  project_vars_part_name: null
+  target_arch: amd64

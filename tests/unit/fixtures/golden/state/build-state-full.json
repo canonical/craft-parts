@@ -1,0 +1,97 @@
+{
+  "assets": {
+    "build-packages": [
+      "build-pkg1"
+    ],
+    "build-slices": [
+      "bash_bins"
+    ],
+    "build-snaps": [],
+    "installed-packages": [
+      "curl"
+    ],
+    "installed-snaps": [
+      "core22"
+    ],
+    "uname": "Linux"
+  },
+  "directories": [],
+  "files": [],
+  "overlay_hash": "6f7665726c61792d68617368",
+  "part_properties": {
+    "after": [
+      "bar"
+    ],
+    "build-attributes": [
+      "attr1",
+      "attr2"
+    ],
+    "build-environment": [
+      {
+        "ENV1": "on"
+      },
+      {
+        "ENV2": "off"
+      }
+    ],
+    "build-packages": [
+      "build-pkg1",
+      "build-pkg2"
+    ],
+    "build-slices": [
+      "base-files_base",
+      "bash_bins"
+    ],
+    "build-snaps": [
+      "build-snap1",
+      "build-snap2"
+    ],
+    "disable-parallel": true,
+    "organize": {
+      "src1": "dest1",
+      "src2": "dest2"
+    },
+    "override-build": "override-build",
+    "override-prime": "override-prime",
+    "override-pull": "override-pull",
+    "override-stage": "override-stage",
+    "plugin": "nil",
+    "prime": [
+      "*"
+    ],
+    "source": "http://example.com/hello-2.3.tar.gz",
+    "source-branch": "release",
+    "source-checksum": "md5/d9210476aac5f367b14e513bdefdee08",
+    "source-commit": "2514f9533ec9b45d07883e10a561b248497a8e3c",
+    "source-depth": 3,
+    "source-subdir": "src",
+    "source-tag": "v2.3",
+    "source-type": "tar",
+    "stage": [
+      "-usr/docs"
+    ],
+    "stage-packages": [
+      "stage-pkg1",
+      "stage-pkg2"
+    ],
+    "stage-snaps": [
+      "stage-snap1",
+      "stage-snap2"
+    ]
+  },
+  "partition": null,
+  "partitions_contents": {},
+  "project_options": {
+    "application_name": "test",
+    "arch_triplet": "x86_64-linux-gnu",
+    "project_vars": {
+      "version": {
+        "part_name": "p1",
+        "updated": false,
+        "value": "1.0"
+      }
+    },
+    "project_vars_part_name": null,
+    "target_arch": "amd64"
+  }
+}
