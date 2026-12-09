@@ -24,6 +24,8 @@ pub enum PartsError {
     CopyLink { message: String },
     /// An organize failure (Python: `errors.FileOrganizeError`).
     Organize { part_name: String, message: String },
+    /// Sort-parts failure carrying the dependency-cycle error.
+    SortParts(#[allow(dead_code)] Box<PartsError>),
     /// Conflicting files between two parts (Python: `errors.PartFilesConflict`).
     PartFilesConflict {
         part_name: String,
@@ -59,6 +61,7 @@ impl PartsError {
             PartsError::CopyTree { .. } => "CopyTreeError",
             PartsError::CopyIo { .. } | PartsError::CopyLink { .. } => "OSError",
             PartsError::Organize { .. } => "FileOrganizeError",
+            PartsError::SortParts(_) => "PartDependencyCycle",
             PartsError::PartFilesConflict { .. } => "PartFilesConflict",
             PartsError::OverlayStageConflict { .. } => "OverlayStageConflict",
         }
@@ -76,6 +79,7 @@ impl PartsError {
             PartsError::Organize { part_name, message } => {
                 format!("Failed to organize part {part_name:?}: {message}.")
             }
+            PartsError::SortParts(_) => "A circular dependency chain was detected.".to_string(),
             PartsError::PartFilesConflict {
                 part_name,
                 other_part_name,
@@ -109,7 +113,8 @@ impl PartsError {
             | PartsError::CopyLink { .. }
             | PartsError::Organize { .. }
             | PartsError::PartFilesConflict { .. }
-            | PartsError::OverlayStageConflict { .. } => None,
+            | PartsError::OverlayStageConflict { .. }
+            | PartsError::SortParts(_) => None,
         }
     }
 
@@ -126,7 +131,8 @@ impl PartsError {
             | PartsError::CopyLink { .. }
             | PartsError::Organize { .. }
             | PartsError::PartFilesConflict { .. }
-            | PartsError::OverlayStageConflict { .. } => None,
+            | PartsError::OverlayStageConflict { .. }
+            | PartsError::SortParts(_) => None,
         }
     }
 }

@@ -758,7 +758,7 @@ mod tests {
 
     #[test]
     fn organize_simple_file() {
-        let (dir, mut install_map) = setup();
+        let (_dir, install_map) = setup();
         let install = install_map["default"].clone();
         fs::write(install.join("src"), b"data").unwrap();
 
@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn organize_to_directory_with_slash() {
-        let (dir, install_map) = setup();
+        let (_dir, install_map) = setup();
         let install = install_map["default"].clone();
         fs::write(install.join("src"), b"data").unwrap();
 
@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn organize_glob() {
-        let (dir, install_map) = setup();
+        let (_dir, install_map) = setup();
         let install = install_map["default"].clone();
         fs::write(install.join("foo"), b"foo").unwrap();
         fs::write(install.join("bar"), b"bar").unwrap();
@@ -794,7 +794,7 @@ mod tests {
 
     #[test]
     fn organize_existing_file_errors() {
-        let (dir, install_map) = setup();
+        let (_dir, install_map) = setup();
         let install = install_map["default"].clone();
         fs::write(install.join("src"), b"data").unwrap();
         fs::write(install.join("dest"), b"old").unwrap();
@@ -807,7 +807,7 @@ mod tests {
 
     #[test]
     fn organize_overwrite() {
-        let (dir, install_map) = setup();
+        let (_dir, install_map) = setup();
         let install = install_map["default"].clone();
         fs::write(install.join("src"), b"new").unwrap();
         fs::write(install.join("dest"), b"old").unwrap();
@@ -819,7 +819,7 @@ mod tests {
 
     #[test]
     fn organize_nested_in_source_errors() {
-        let (dir, install_map) = setup();
+        let (_dir, install_map) = setup();
         let install = install_map["default"].clone();
         fs::create_dir_all(install.join("dir/sub")).unwrap();
         fs::write(install.join("dir/sub/file"), b"x").unwrap();

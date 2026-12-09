@@ -79,6 +79,34 @@ impl<T: Into<Value>> From<Vec<T>> for Value {
     }
 }
 
+/// Convert an emitter Value into its JSON equivalent (for state
+/// property comparisons against JSON snapshots).
+pub fn to_json(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Null => serde_json::Value::Null,
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Int(i) => serde_json::Value::Number((*i).into()),
+        Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Value::Str(s) => serde_json::Value::String(s.clone()),
+        Value::Seq(items) => serde_json::Value::Array(items.iter().map(to_json).collect()),
+        Value::Map(entries) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in entries {
+                map.insert(k.clone(), to_json(v));
+            }
+            serde_json::Value::Object(map)
+        }
+        Value::Set(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|s| serde_json::Value::String(s.clone()))
+                .collect(),
+        ),
+    }
+}
+
 /// Serialize a value to YAML bytes matching `yaml.safe_dump` output
 /// (including the document-terminating newline).
 pub fn to_yaml(value: &Value) -> String {

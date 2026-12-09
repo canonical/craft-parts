@@ -957,7 +957,7 @@ fn yaml_to_value(value: &YamlValue) -> Value {
     }
 }
 
-fn yaml_to_json(value: &YamlValue) -> serde_json::Value {
+pub fn yaml_to_json(value: &YamlValue) -> serde_json::Value {
     match value {
         YamlValue::Null => serde_json::Value::Null,
         YamlValue::Bool(b) => serde_json::Value::Bool(*b),
@@ -1019,6 +1019,72 @@ fn get_json_map(data: &YamlValue, key: &str) -> serde_json::Map<String, serde_js
         }
         _ => serde_json::Map::new(),
     }
+}
+
+/// Decode a hex string into bytes; empty on failure.
+pub fn hex_to_bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Construct a synthetic state for a step (planner's _run_step),
+/// with part properties and project options.
+pub fn synthetic_for(
+    step: Step,
+    properties: Vec<(String, crate::yaml_emitter::Value)>,
+    options: &crate::project_vars::ProjectOptions,
+) -> StepStateData {
+    let base = crate::states::MigrationState {
+        part_properties: properties,
+        project_options: options.clone(),
+        ..Default::default()
+    };
+    match step {
+        Step::Pull => StepStateData::Pull(PullState {
+            base,
+            assets: Default::default(),
+            outdated_dirs: None,
+            outdated_files: None,
+        }),
+        Step::Overlay => StepStateData::Overlay(OverlayState { base }),
+        Step::Build => StepStateData::Build(BuildState {
+            base,
+            assets: Default::default(),
+            overlay_hash: None,
+        }),
+        Step::Stage => StepStateData::Stage(StageState {
+            base,
+            backstage_files: vec![],
+            backstage_directories: vec![],
+            overlay_hash: None,
+        }),
+        Step::Prime => StepStateData::Prime(PrimeState {
+            base,
+            dependency_paths: vec![],
+            primed_stage_packages: vec![],
+        }),
+    }
+}
+
+/// Construct a synthetic PULL state carrying outdated files/dirs.
+pub fn synthetic_pull(
+    properties: Vec<(String, crate::yaml_emitter::Value)>,
+    options: &crate::project_vars::ProjectOptions,
+    outdated_files: Option<Vec<String>>,
+    outdated_dirs: Option<Vec<String>>,
+) -> StepStateData {
+    StepStateData::Pull(PullState {
+        base: crate::states::MigrationState {
+            part_properties: properties,
+            project_options: options.clone(),
+            ..Default::default()
+        },
+        assets: Default::default(),
+        outdated_dirs,
+        outdated_files,
+    })
 }
 
 /// Build a hex-string validator mirror (`validate_hex_string`): values must

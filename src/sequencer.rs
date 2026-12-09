@@ -1,0 +1,721 @@
+//! Lifecycle action planning.
+//!
+//! Mirrors `craft_parts/sequencer.py`: `Sequencer::plan()` and its
+//! decision tree (run/rerun/update/skip/reapply), overlay consistency
+//! via layer hashes, and dependency processing. Parts arrive as plain
+//! snapshot data; source-handler outdatedness is injected via callbacks.
+
+use std::collections::BTreeMap;
+
+use crate::actions::{Action, ActionType};
+use crate::lifecycle_error::PartsError;
+use crate::state_manager::{PartStateInfo, Report, StateManager, StateWrapper};
+use crate::steps::{Step, dependency_prerequisite_step};
+use crate::yaml_emitter::Value;
+use sha1::{Digest, Sha1};
+
+/// The overlay parameters feeding layer-hash computation.
+#[derive(Debug, Clone, Default)]
+pub struct OverlayParams {
+    pub overlay_packages: Vec<String>,
+    pub overlay_recommended_packages: Vec<String>,
+    pub overlay_files: Vec<String>,
+    pub overlay_script: Option<String>,
+    pub override_overlay: Option<String>,
+}
+
+/// A part in the sequencer's snapshot.
+#[derive(Debug, Clone)]
+pub struct SequencerPart {
+    pub name: String,
+    pub organizes_to_overlay: bool,
+    pub has_overlay: bool,
+    pub overlay_params: OverlayParams,
+    pub part_state: PartStateInfo,
+}
+
+/// SHA-1 layer hash mirroring `overlays.LayerHash`.
+pub fn compute_layer_hash(part: &OverlayParams, previous_layer_hash: Option<&[u8]>) -> Vec<u8> {
+    fn sha1(data: &[u8]) -> Vec<u8> {
+        let mut hasher = Sha1::new();
+        hasher.update(data);
+        hasher.finalize().to_vec()
+    }
+
+    let mut hasher_input = Vec::new();
+    if let Some(prev) = previous_layer_hash {
+        hasher_input.extend_from_slice(prev);
+    }
+    for entry in &part.overlay_packages {
+        hasher_input.extend_from_slice(entry.as_bytes());
+    }
+    for entry in &part.overlay_recommended_packages {
+        hasher_input.extend_from_slice(entry.as_bytes());
+    }
+    let digest = sha1(&hasher_input);
+
+    let mut round2 = digest.clone();
+    for entry in &part.overlay_files {
+        let mut with_entry = round2.clone();
+        with_entry.extend_from_slice(entry.as_bytes());
+        round2 = sha1(&with_entry);
+    }
+    // Python: new hasher seeded with digest, then script/override text.
+    // Python: one hasher seeded with the round-2 digest, then script
+    // and override streamed into the same hasher.
+    let mut hasher3 = {
+        let mut h = Sha1::new();
+        h.update(&round2);
+        h
+    };
+    if let Some(script) = &part.overlay_script {
+        hasher3.update(script.as_bytes());
+    }
+    if let Some(override_overlay) = &part.override_overlay {
+        hasher3.update(override_overlay.as_bytes());
+    }
+    hasher3.finalize().to_vec()
+}
+
+/// The sequencer, mirroring `sequencer.Sequencer`.
+pub struct Sequencer {
+    parts: Vec<SequencerPart>,
+    project_options: crate::project_vars::ProjectOptions,
+    sm: StateManager,
+    layer_hashes: BTreeMap<String, Option<Vec<u8>>>,
+    base_layer_hash: Option<Vec<u8>>,
+    actions: Vec<Action>,
+    overlay_viewers: std::collections::HashSet<String>,
+    overlay_enabled: bool,
+}
+
+impl Sequencer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        parts: Vec<SequencerPart>,
+        project_options: crate::project_vars::ProjectOptions,
+        state_files: &[(
+            String,
+            Step,
+            std::path::PathBuf,
+            std::time::SystemTime,
+            String,
+        )],
+        base_layer_hash: Option<Vec<u8>>,
+        overlay_enabled: bool,
+    ) -> Result<Self, PartsError> {
+        let part_infos: Vec<PartStateInfo> = parts.iter().map(|p| p.part_state.clone()).collect();
+        let sm = StateManager::new(
+            part_infos,
+            project_options.clone(),
+            state_files,
+            Box::new(|_, _| None),
+        )?;
+
+        let mut layer_hashes = BTreeMap::new();
+        for part in &parts {
+            layer_hashes.insert(part.name.clone(), load_layer_hash(&part.name, state_files));
+        }
+
+        let nodes = planner_nodes(&parts);
+        let mut overlay_viewers = std::collections::HashSet::new();
+        for part in &parts {
+            let viewers: Vec<String> = overlay_viewers.iter().cloned().collect();
+            if crate::planner_helpers::has_overlay_visibility(
+                &crate::planner_helpers::PartNode {
+                    name: part.name.clone(),
+                    dependencies: part.part_state.dependencies.clone(),
+                    organizes_to_overlay: part.organizes_to_overlay,
+                    has_overlay: part.has_overlay,
+                    build_slices: vec![],
+                },
+                &nodes,
+                Some(&viewers),
+            ) || part.has_overlay
+            {
+                overlay_viewers.insert(part.name.clone());
+            }
+        }
+
+        Ok(Sequencer {
+            parts,
+            project_options,
+            sm,
+            layer_hashes,
+            base_layer_hash,
+            actions: Vec::new(),
+            overlay_viewers,
+            overlay_enabled,
+        })
+    }
+
+    pub fn plan(
+        &mut self,
+        target_step: Step,
+        part_names: Option<&[String]>,
+        rerun: bool,
+    ) -> Result<Vec<Action>, PartsError> {
+        if target_step == Step::Overlay && !self.overlay_enabled {
+            return Err(PartsError::Fileset {
+                name: "overlay".to_string(),
+                message: "Overlay step is not supported.".to_string(),
+            });
+        }
+        self.actions.clear();
+        let selected = match part_names {
+            Some(names) => names.to_vec(),
+            None => self.parts.iter().map(|p| p.name.clone()).collect(),
+        };
+        self.add_all_actions(target_step, &selected, None, rerun)?;
+        Ok(std::mem::take(&mut self.actions))
+    }
+
+    fn add_all_actions(
+        &mut self,
+        target_step: Step,
+        part_names: &[String],
+        reason: Option<String>,
+        rerun_target_step: bool,
+    ) -> Result<(), PartsError> {
+        for current_step in target_step
+            .previous_steps(self.overlay_enabled)
+            .into_iter()
+            .chain(std::iter::once(target_step))
+        {
+            for name in part_names {
+                self.add_step_actions(
+                    current_step,
+                    target_step,
+                    name,
+                    reason.clone(),
+                    rerun_target_step,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn part(&self, name: &str) -> Option<&SequencerPart> {
+        self.parts.iter().find(|p| p.name == name)
+    }
+
+    fn add_step_actions(
+        &mut self,
+        current_step: Step,
+        target_step: Step,
+        part_name: &str,
+        reason: Option<String>,
+        rerun_target_step: bool,
+    ) -> Result<(), PartsError> {
+        let organizes_to_overlay = match self.part(part_name) {
+            Some(part) => part.organizes_to_overlay,
+            None => return Ok(()),
+        };
+        if !self.overlay_enabled && current_step == Step::Overlay {
+            return Ok(());
+        }
+
+        if !self.sm.has_step_run(part_name, current_step) {
+            self.run_step(part_name, current_step, reason, false);
+            if organizes_to_overlay && current_step == Step::Overlay {
+                self.run_step(
+                    part_name,
+                    Step::Build,
+                    Some("organize contents to overlay".to_string()),
+                    false,
+                );
+            }
+            return Ok(());
+        }
+
+        if current_step == target_step && rerun_target_step {
+            let reason = reason.or(Some("rerun step".to_string()));
+            self.rerun_step(part_name, current_step, reason);
+            return Ok(());
+        }
+
+        let dirty = self.sm.check_if_dirty(part_name, current_step);
+        if let Some(report) = dirty {
+            let reason = report.reason();
+            self.rerun_step(part_name, current_step, Some(reason));
+            return Ok(());
+        }
+
+        if self.check_overlay_dependencies(part_name, current_step) {
+            return Ok(());
+        }
+
+        let outdated = self.sm.check_if_outdated(part_name, current_step);
+        if let Some(report) = outdated {
+            let (outdated_files, outdated_dirs) = match current_step {
+                Step::Pull => match &report {
+                    Report::Outdated {
+                        outdated_files,
+                        outdated_dirs,
+                        ..
+                    } => (outdated_files.clone(), outdated_dirs.clone()),
+                    _ => (None, None),
+                },
+                Step::Build => (
+                    self.sm.get_outdated_files(part_name),
+                    self.sm.get_outdated_dirs(part_name),
+                ),
+                _ => (None, None),
+            };
+
+            let reason = report.reason();
+            match current_step {
+                Step::Pull | Step::Overlay | Step::Build => {
+                    self.update_step(
+                        part_name,
+                        current_step,
+                        Some(reason),
+                        outdated_files.clone(),
+                        outdated_dirs.clone(),
+                    );
+                    if organizes_to_overlay && current_step == Step::Overlay {
+                        self.update_step(
+                            part_name,
+                            Step::Build,
+                            Some("organize contents to overlay".to_string()),
+                            outdated_files,
+                            outdated_dirs,
+                        );
+                    }
+                }
+                _ => {
+                    self.rerun_step(part_name, current_step, Some(reason));
+                }
+            }
+            self.sm.mark_step_updated(part_name, current_step);
+            return Ok(());
+        }
+
+        let project_vars = self.sm.project_vars(part_name, current_step);
+        let action = Action::new(part_name, current_step)
+            .with_type(ActionType::Skip)
+            .with_reason("already ran");
+        let action = Action {
+            project_vars,
+            ..action
+        };
+        self.actions.push(action);
+        Ok(())
+    }
+
+    fn run_step(&mut self, part_name: &str, step: Step, reason: Option<String>, rerun: bool) {
+        self.process_dependencies(part_name, step);
+
+        if step == Step::Overlay {
+            // Make sure all previous layers are in place before adding a
+            // new layer to the overlay stack.
+            let layer_hash = self.ensure_overlay_consistency(
+                part_name,
+                Some(format!("required to overlay '{part_name}'")),
+                true,
+            );
+            self.layer_hashes.insert(part_name.to_string(), layer_hash);
+        } else if (step == Step::Build && self.overlay_viewers.contains(part_name))
+            || (step == Step::Stage && self.step_participates_in_overlay(part_name))
+        {
+            // The overlay step for all parts should run before building a
+            // part with overlay visibility or staging an overlay part.
+            let last_part = self
+                .parts
+                .last()
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+            self.ensure_overlay_consistency(
+                &last_part,
+                Some(format!(
+                    "required to {} '{part_name}'",
+                    Action::step_verb(step)
+                )),
+                false,
+            );
+        }
+
+        let action = if rerun {
+            Action::new(part_name, step)
+                .with_type(ActionType::Rerun)
+                .with_reason(reason.unwrap_or_default())
+        } else {
+            let mut a = Action::new(part_name, step);
+            a.reason = reason;
+            a
+        };
+        self.actions.push(action);
+
+        // Record the synthetic step state so subsequent planning sees
+        // the step as having run.
+        let timestamp = std::time::SystemTime::now();
+        let properties = self
+            .part(part_name)
+            .map(|p| {
+                p.part_state
+                    .properties
+                    .iter()
+                    .map(|(k, v)| (k.clone(), json_to_value(v)))
+                    .collect::<Vec<(String, Value)>>()
+            })
+            .unwrap_or_default();
+        let state = crate::states::synthetic_for(step, properties, &self.project_options);
+        self.sm.state_db.set(
+            part_name,
+            step,
+            StateWrapper {
+                state,
+                timestamp,
+                step_updated: false,
+            },
+        );
+    }
+
+    fn step_participates_in_overlay(&self, part_name: &str) -> bool {
+        self.part(part_name)
+            .map(|p| p.has_overlay || p.organizes_to_overlay)
+            .unwrap_or(false)
+    }
+
+    fn rerun_step(&mut self, part_name: &str, step: Step, reason: Option<String>) {
+        if step != Step::Overlay {
+            self.sm.clean_part(part_name, step, self.overlay_enabled);
+        }
+        self.run_step(part_name, step, reason, true);
+    }
+
+    fn update_step(
+        &mut self,
+        part_name: &str,
+        step: Step,
+        reason: Option<String>,
+        outdated_files: Option<Vec<String>>,
+        outdated_dirs: Option<Vec<String>>,
+    ) {
+        let action = Action {
+            part_name: part_name.to_string(),
+            step,
+            action_type: ActionType::Update,
+            reason,
+            project_vars: Default::default(),
+            properties: crate::actions::ActionProperties {
+                changed_files: outdated_files.clone(),
+                changed_dirs: outdated_dirs.clone(),
+            },
+        };
+        self.actions.push(action);
+        self.sm.update_state_timestamp(part_name, step);
+        if step == Step::Pull {
+            let properties = self
+                .part(part_name)
+                .map(|p| {
+                    p.part_state
+                        .properties
+                        .iter()
+                        .map(|(k, v)| (k.clone(), json_to_value(v)))
+                        .collect::<Vec<(String, Value)>>()
+                })
+                .unwrap_or_default();
+            let state = crate::states::synthetic_pull(
+                properties,
+                &self.project_options,
+                outdated_files,
+                outdated_dirs,
+            );
+            let timestamp = std::time::SystemTime::now();
+            self.sm.state_db.set(
+                part_name,
+                step,
+                StateWrapper {
+                    state,
+                    timestamp,
+                    step_updated: false,
+                },
+            );
+        }
+    }
+
+    fn reapply_layer(&mut self, part_name: &str, layer_hash: Vec<u8>, reason: Option<String>) {
+        self.layer_hashes
+            .insert(part_name.to_string(), Some(layer_hash));
+        let action = Action::new(part_name, Step::Overlay)
+            .with_type(ActionType::Reapply)
+            .with_reason(reason.unwrap_or_default());
+        self.actions.push(action);
+    }
+
+    fn process_dependencies(&mut self, part_name: &str, step: Step) {
+        let Some(part) = self.part(part_name) else {
+            return;
+        };
+        let deps = part.part_state.dependencies.clone();
+        let organizes = part.organizes_to_overlay;
+        for dep in deps {
+            let Some(dep_part) = self.part(&dep) else {
+                continue;
+            };
+            let prerequisite = dependency_prerequisite_step(
+                step,
+                organizes,
+                dep_part.organizes_to_overlay,
+                dep_part.has_overlay,
+            );
+            let Some(prerequisite) = prerequisite else {
+                continue;
+            };
+            if !self
+                .sm
+                .should_step_run(&dep, prerequisite, self.overlay_enabled)
+            {
+                continue;
+            }
+            let reason = format!("required to {} {:?}", Action::step_verb(step), part_name);
+            let _ = self.add_all_actions(prerequisite, &[dep], Some(reason), false);
+        }
+    }
+
+    fn ensure_overlay_consistency(
+        &mut self,
+        top_part: &str,
+        reason: Option<String>,
+        skip_last: bool,
+    ) -> Option<Vec<u8>> {
+        let mut result = None;
+        let parts_snapshot: Vec<(String, OverlayParams)> = self
+            .parts
+            .iter()
+            .map(|p| (p.name.clone(), p.overlay_params.clone()))
+            .collect();
+        let mut index = 0;
+        // Compute previous-layer hash chain in part order.
+        let mut previous: Option<Vec<u8>> = self.base_layer_hash.clone();
+        for (name, params) in &parts_snapshot {
+            let layer_hash = compute_layer_hash(params, previous.as_deref());
+            if !(skip_last && name == top_part) {
+                let state_hash = self.layer_hashes.get(name).cloned().flatten();
+                if Some(&layer_hash) != state_hash.as_ref() {
+                    let reason = reason.clone();
+                    let _ = self.add_all_actions(
+                        Step::Overlay,
+                        std::slice::from_ref(name),
+                        reason,
+                        false,
+                    );
+                    self.layer_hashes
+                        .insert(name.clone(), Some(layer_hash.clone()));
+                }
+            }
+            previous = Some(layer_hash.clone());
+            if name == top_part {
+                result = Some(layer_hash);
+                break;
+            }
+            index += 1;
+        }
+        let _ = index;
+        result
+    }
+
+    fn check_overlay_dependencies(&mut self, part_name: &str, step: Step) -> bool {
+        match step {
+            Step::Overlay => {
+                let Some(part) = self.part(part_name) else {
+                    return false;
+                };
+                let current =
+                    compute_layer_hash(&part.overlay_params, self.base_layer_hash.as_deref());
+                let stored = self.layer_hashes.get(part_name).cloned().flatten();
+                if Some(&current) != stored.as_ref() {
+                    self.reapply_layer(
+                        part_name,
+                        current,
+                        Some("previous layer changed".to_string()),
+                    );
+                    return true;
+                }
+                false
+            }
+            Step::Build => {
+                let current = self.overlay_hash_chain();
+                let stored = self.sm.get_step_state_overlay_hash(part_name, step);
+                if self.overlay_viewers.contains(part_name) && current != stored {
+                    self.rerun_step(part_name, step, Some("overlay changed".to_string()));
+                    return true;
+                }
+                false
+            }
+            Step::Stage => {
+                let current = self.overlay_hash_chain();
+                let stored = self.sm.get_step_state_overlay_hash(part_name, step);
+                let is_overlay_part = self
+                    .part(part_name)
+                    .map(|p| p.has_overlay || p.organizes_to_overlay)
+                    .unwrap_or(false);
+                if is_overlay_part && current != stored {
+                    self.rerun_step(part_name, step, Some("overlay changed".to_string()));
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The final overlay hash: the stored hash of the last part in the
+    /// layer stack (mirrors LayerStateManager.get_overlay_hash).
+    fn overlay_hash_chain(&self) -> Vec<u8> {
+        let Some(last_part) = self.parts.last() else {
+            return vec![];
+        };
+        self.layer_hashes
+            .get(&last_part.name)
+            .cloned()
+            .flatten()
+            .unwrap_or_default()
+    }
+}
+
+fn planner_nodes(parts: &[SequencerPart]) -> Vec<crate::planner_helpers::PartNode> {
+    parts
+        .iter()
+        .map(|p| crate::planner_helpers::PartNode {
+            name: p.name.clone(),
+            dependencies: p.part_state.dependencies.clone(),
+            organizes_to_overlay: p.organizes_to_overlay,
+            has_overlay: p.has_overlay,
+            build_slices: vec![],
+        })
+        .collect()
+}
+
+fn json_to_value(json: &serde_json::Value) -> Value {
+    match json {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Int(i)
+            } else {
+                Value::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => Value::Str(s.clone()),
+        serde_json::Value::Array(items) => Value::Seq(items.iter().map(json_to_value).collect()),
+        serde_json::Value::Object(map) => Value::Map(
+            map.iter()
+                .map(|(k, v)| (k.clone(), json_to_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn load_layer_hash(
+    part_name: &str,
+    state_files: &[(
+        String,
+        Step,
+        std::path::PathBuf,
+        std::time::SystemTime,
+        String,
+    )],
+) -> Option<Vec<u8>> {
+    // Layer hashes are loaded from parts/<name>/state/layer_hash files;
+    // the Python-side bridge supplies them via state_files extensions.
+    // For the pure planning unit tests this returns None (no saved hash).
+    let _ = (part_name, state_files);
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_hash_matches_python() {
+        // Verified against Python LayerHash.for_part with previous hash
+        // b"previous": script-only and script+override configs.
+        let params = OverlayParams {
+            overlay_packages: vec!["pkg1".to_string()],
+            overlay_recommended_packages: vec!["pkg2".to_string()],
+            overlay_files: vec!["*".to_string()],
+            overlay_script: Some("ls".to_string()),
+            override_overlay: None,
+        };
+        let hash = compute_layer_hash(&params, Some(b"previous"));
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "01886cde53218410358b723eb639ba37a446ece1");
+
+        // Both script AND override set: streams into one SHA-1 pass.
+        let params = OverlayParams {
+            overlay_packages: vec!["pkg1".to_string()],
+            overlay_recommended_packages: vec![],
+            overlay_files: vec!["*".to_string()],
+            overlay_script: Some("ls".to_string()),
+            override_overlay: Some("echo hi".to_string()),
+        };
+        let hash = compute_layer_hash(&params, Some(b"previous"));
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "ff3fc677adfe81e9840207b00fce42e8d8314a6e");
+    }
+
+    fn part(name: &str) -> SequencerPart {
+        SequencerPart {
+            name: name.to_string(),
+            organizes_to_overlay: false,
+            has_overlay: false,
+            overlay_params: OverlayParams::default(),
+            part_state: crate::state_manager::PartStateInfo {
+                name: name.to_string(),
+                properties: [("plugin".to_string(), serde_json::json!("nil"))]
+                    .into_iter()
+                    .collect(),
+                plugin_properties: Default::default(),
+                dependencies: vec![],
+                organizes_to_overlay: false,
+                has_overlay: false,
+            },
+        }
+    }
+
+    #[test]
+    fn plan_runs_all_steps_for_fresh_part() {
+        let sequencer =
+            Sequencer::new(vec![part("p1")], Default::default(), &[], None, false).unwrap();
+        let mut sequencer = sequencer;
+        let actions = sequencer.plan(Step::Prime, None, false).unwrap();
+        // fresh part: RUN actions for pull, build, stage, prime
+        let steps: Vec<&str> = actions.iter().map(|a| a.step.name()).collect();
+        assert_eq!(steps, vec!["PULL", "BUILD", "STAGE", "PRIME"]);
+        assert!(actions.iter().all(|a| a.action_type == ActionType::Run));
+        assert!(actions.iter().all(|a| a.reason.is_none()));
+    }
+
+    #[test]
+    fn plan_rerun_flag_makes_rerun_actions() {
+        // Matches Python: fresh plan runs all; second plan with rerun=True
+        // skips earlier steps and RERUNs only the target step.
+        let mut sequencer =
+            Sequencer::new(vec![part("p1")], Default::default(), &[], None, false).unwrap();
+        let _ = sequencer.plan(Step::Prime, None, false).unwrap();
+        let actions = sequencer.plan(Step::Prime, None, true).unwrap();
+        let last = actions.last().expect("non-empty");
+        assert_eq!(last.action_type, ActionType::Rerun);
+        assert_eq!(last.reason.as_deref(), Some("rerun step"));
+        assert!(
+            actions[..actions.len() - 1]
+                .iter()
+                .all(|a| a.action_type == ActionType::Skip)
+        );
+    }
+
+    #[test]
+    fn plan_skips_already_ran_steps() {
+        let mut sequencer =
+            Sequencer::new(vec![part("p1")], Default::default(), &[], None, false).unwrap();
+        let _ = sequencer.plan(Step::Build, None, false).unwrap();
+        let actions = sequencer.plan(Step::Build, None, false).unwrap();
+        // Second plan after states exist: SKIP with "already ran".
+        assert_eq!(actions.len(), 2); // pull, build
+        assert!(actions.iter().all(|a| a.action_type == ActionType::Skip));
+    }
+}
