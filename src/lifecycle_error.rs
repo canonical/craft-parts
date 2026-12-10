@@ -28,6 +28,15 @@ pub enum PartsError {
     SortParts(#[allow(dead_code)] Box<PartsError>),
     /// An invalid action request (Python: `errors.InvalidAction`).
     InvalidAction { message: String },
+    /// Build-slices root is missing bash (Python: `errors.BuildSlicesEnvironmentError`).
+    BuildSlicesEnvironment,
+    /// Scriptlet execution failure (Python: `errors.ScriptletRunError`).
+    ScriptletRun {
+        part_name: String,
+        scriptlet_name: String,
+        exit_code: i32,
+        stderr: String,
+    },
     /// Conflicting files between two parts (Python: `errors.PartFilesConflict`).
     PartFilesConflict {
         part_name: String,
@@ -65,6 +74,8 @@ impl PartsError {
             PartsError::Organize { .. } => "FileOrganizeError",
             PartsError::SortParts(_) => "PartDependencyCycle",
             PartsError::InvalidAction { .. } => "InvalidAction",
+            PartsError::BuildSlicesEnvironment => "BuildSlicesEnvironmentError",
+            PartsError::ScriptletRun { .. } => "ScriptletRunError",
             PartsError::PartFilesConflict { .. } => "PartFilesConflict",
             PartsError::OverlayStageConflict { .. } => "OverlayStageConflict",
         }
@@ -84,6 +95,15 @@ impl PartsError {
             }
             PartsError::SortParts(_) => "A circular dependency chain was detected.".to_string(),
             PartsError::InvalidAction { message } => message.clone(),
+            PartsError::BuildSlicesEnvironment => {
+                "Build environment created from build-slices is missing '/bin/bash'.".to_string()
+            }
+            PartsError::ScriptletRun {
+                part_name,
+                scriptlet_name,
+                exit_code,
+                ..
+            } => format!("'{scriptlet_name}' in part '{part_name}' failed with code {exit_code}."),
             PartsError::PartFilesConflict {
                 part_name,
                 other_part_name,
@@ -120,6 +140,12 @@ impl PartsError {
             | PartsError::OverlayStageConflict { .. }
             | PartsError::InvalidAction { .. }
             | PartsError::SortParts(_) => None,
+            PartsError::BuildSlicesEnvironment => Some(
+                "Add 'bash_bins' and 'base-files_base' to the 'build-slices' key of one of the parts that declare build slices or to the root-level 'build-slices' key.".to_string(),
+            ),
+            PartsError::ScriptletRun { .. } => Some(
+                "Review the scriptlet and make sure it's correct.".to_string(),
+            ),
         }
     }
 
@@ -139,6 +165,12 @@ impl PartsError {
             | PartsError::OverlayStageConflict { .. }
             | PartsError::InvalidAction { .. }
             | PartsError::SortParts(_) => None,
+            PartsError::BuildSlicesEnvironment => Some(
+                "Add 'bash_bins' and 'base-files_base' to the 'build-slices' key of one of the parts that declare build slices or to the root-level 'build-slices' key.".to_string(),
+            ),
+            PartsError::ScriptletRun { .. } => Some(
+                "Review the scriptlet and make sure it's correct.".to_string(),
+            ),
         }
     }
 }

@@ -56,6 +56,7 @@ impl<'a> Executor<'a> {
         backend: &'a dyn LifecycleBackend,
         parts: Vec<PartExecutionData>,
         work_dir: &Path,
+        overlay_enabled: bool,
     ) -> Self {
         let partitions = parts
             .first()
@@ -75,13 +76,144 @@ impl<'a> Executor<'a> {
             parts,
             dirs,
             partitions,
-            overlay_enabled: false,
+            overlay_enabled,
             partitions_enabled: true,
         }
     }
 
     pub fn part(&self, name: &str) -> Option<&PartExecutionData> {
         self.parts.iter().find(|p| p.name == name)
+    }
+
+    /// Prepare the execution environment. Mirrors `Executor.prologue`
+    /// (executor.py:109-142): build packages, build snaps, build slices,
+    /// plugin environment validation, then prologue callbacks.
+    pub fn prologue(&self) -> Result<(), PartsError> {
+        // _install_build_packages: consolidated build packages for all parts.
+        let mut build_packages: std::collections::BTreeSet<String> = Default::default();
+        for part in &self.parts {
+            build_packages.extend(self.backend.get_build_packages(&part.name)?);
+        }
+        if !build_packages.is_empty() {
+            let packages: Vec<String> = build_packages.into_iter().collect();
+            self.backend.install_packages(&packages)?;
+        }
+
+        // _install_build_snaps: required + extra build snaps.
+        let mut required_build_snaps: std::collections::BTreeSet<String> = Default::default();
+        for part in &self.parts {
+            required_build_snaps.extend(self.backend.get_build_snaps(&part.name)?);
+        }
+        if !required_build_snaps.is_empty() {
+            let snaps: Vec<String> = required_build_snaps.into_iter().collect();
+            self.backend.install_build_snaps(&snaps)?;
+        }
+
+        // _cut_build_slices: routed through the backend (chisel +
+        // SlicesState bookkeeping live Python-side); stale-state deletion
+        // when no slices are requested is the backend's responsibility.
+        self.backend.cut_build_slices()?;
+
+        // _verify_plugin_environment: routed via backend per part.
+        for part in &self.parts {
+            // Parts with build-slices validate inside the step chroot.
+            if spec_list(&part.properties, &["build-slices"]).is_empty() {
+                self.backend.verify_plugin_environment(&part.name)?;
+            }
+        }
+
+        self.backend.run_prologue()
+    }
+
+    /// Finish the execution environment. Mirrors `Executor.epilogue`.
+    pub fn epilogue(&self) -> Result<(), PartsError> {
+        self.backend.run_epilogue()
+    }
+
+    /// Clean the given parts, or all parts. Mirrors `Executor.clean`
+    /// (executor.py:172-230): clean steps in reverse order per part, then
+    /// remove top-level dirs when no part names are given.
+    pub fn clean(
+        &self,
+        initial_step: Step,
+        part_names: Option<&[String]>,
+        work_dir: &Path,
+    ) -> Result<(), PartsError> {
+        let mut selected_steps: Vec<Step> = initial_step
+            .next_steps(self.overlay_enabled)
+            .into_iter()
+            .collect();
+        selected_steps.insert(0, initial_step);
+        selected_steps.reverse();
+
+        let selected_parts: Vec<&PartExecutionData> = match part_names {
+            Some(names) => self
+                .parts
+                .iter()
+                .filter(|p| names.contains(&p.name))
+                .collect(),
+            None => self.parts.iter().collect(),
+        };
+
+        for part in selected_parts {
+            let dirs = self.dirs(&part.name).expect("dirs");
+            for step in &selected_steps {
+                self.clean_step(part, dirs, *step);
+            }
+        }
+
+        // Top-level directory removal when no specific parts given.
+        if part_names.is_none() {
+            for prime_dir in self.dirs.values().flat_map(|d| d.prime_dirs.values()) {
+                if prime_dir.exists() {
+                    let _ = std::fs::remove_dir_all(prime_dir);
+                }
+            }
+            if initial_step <= Step::Stage {
+                for stage_dir in self.dirs.values().flat_map(|d| d.stage_dirs.values()) {
+                    if stage_dir.exists() {
+                        let _ = std::fs::remove_dir_all(stage_dir);
+                    }
+                }
+            }
+            if initial_step <= Step::Pull {
+                let parts_dir = work_dir.join("parts");
+                if parts_dir.exists() {
+                    let _ = std::fs::remove_dir_all(parts_dir);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One step's clean, mirroring PartHandler.clean_step's handlers.
+    fn clean_step(&self, part: &PartExecutionData, dirs: &PartDirs, step: Step) {
+        match step {
+            Step::Pull => {
+                remove_entry(&dirs.part_packages_dir);
+                remove_entry(&dirs.part_snaps_dir);
+                remove_entry(&dirs.part_src_dir);
+            }
+            Step::Build => {
+                remove_entry(&dirs.part_build_dir);
+                for d in dirs.part_install_dirs.values() {
+                    remove_entry(d);
+                }
+                remove_entry(&dirs.part_export_dir);
+            }
+            Step::Stage | Step::Prime => {
+                // Shared-dir cleaning needs cross-part state loading;
+                // handled via migration helpers when states are wired.
+            }
+            Step::Overlay => {
+                for d in dirs.part_layer_dirs.values() {
+                    remove_entry(d);
+                }
+                let _ = std::fs::remove_file(dirs.part_state_dir.join("layer_hash"));
+            }
+        }
+        let _ = std::fs::remove_file(dirs.part_state_dir.join(step.state_file_name()));
+        let _ = part;
     }
 
     pub fn dirs(&self, name: &str) -> Option<&PartDirs> {
@@ -134,13 +266,19 @@ impl<'a> Executor<'a> {
                 self.run_step(action, false)
             }
             ActionType::Update => self.run_update(action),
-            // Python raises InvalidAction for reapply on non-overlay.
+            // Python raises InvalidAction for reapply on non-overlay
+            // steps; overlay reapply is handled in phase 4b's overlay
+            // step body (via the backend).
             ActionType::Reapply => {
-                let step_name = action.step.name().to_lowercase();
-                Err(invalid_action(&format!(
-                    "cannot reapply step {step_name:?} of {:?}",
-                    action.part_name
-                )))
+                if action.step == Step::Overlay && self.overlay_enabled {
+                    self.backend.reapply_overlay(&action.part_name)
+                } else {
+                    let step_name = action.step.name().to_lowercase();
+                    Err(invalid_action(&format!(
+                        "cannot reapply step '{step_name}' of {:?}",
+                        action.part_name
+                    )))
+                }
             }
             ActionType::Skip => unreachable!(),
         }
@@ -608,7 +746,7 @@ mod tests {
     fn pull_creates_source_dir_and_state_file() {
         let tmp = tempfile::tempdir().unwrap();
         let backend = NullBackend;
-        let executor = Executor::new(&backend, vec![execution_data("p1")], tmp.path());
+        let executor = Executor::new(&backend, vec![execution_data("p1")], tmp.path(), false);
         let actions = vec![Action::new("p1", Step::Pull)];
         executor.execute(&actions).unwrap();
         let dirs = executor.dirs("p1").unwrap();
@@ -624,7 +762,7 @@ mod tests {
     fn build_copies_source_tree() {
         let tmp = tempfile::tempdir().unwrap();
         let backend = NullBackend;
-        let executor = Executor::new(&backend, vec![execution_data("p1")], tmp.path());
+        let executor = Executor::new(&backend, vec![execution_data("p1")], tmp.path(), false);
         // Seed the source dir.
         let dirs = executor.dirs("p1").unwrap();
         fs::create_dir_all(&dirs.part_src_dir).unwrap();
@@ -638,7 +776,7 @@ mod tests {
     fn stage_migrates_install_to_stage() {
         let tmp = tempfile::tempdir().unwrap();
         let backend = NullBackend;
-        let executor = Executor::new(&backend, vec![execution_data("p1")], tmp.path());
+        let executor = Executor::new(&backend, vec![execution_data("p1")], tmp.path(), false);
         let dirs = executor.dirs("p1").unwrap();
         fs::create_dir_all(dirs.part_install_dirs["default"].join("sub")).unwrap();
         fs::write(
@@ -655,7 +793,7 @@ mod tests {
     fn skip_action_is_a_no_op() {
         let tmp = tempfile::tempdir().unwrap();
         let backend = NullBackend;
-        let executor = Executor::new(&backend, vec![execution_data("p1")], tmp.path());
+        let executor = Executor::new(&backend, vec![execution_data("p1")], tmp.path(), false);
         let actions = vec![Action::new("p1", Step::Pull).with_type(ActionType::Skip)];
         executor.execute(&actions).unwrap();
         // No state file: the step didn't run.

@@ -54,12 +54,17 @@ pub fn compute_layer_hash(part: &OverlayParams, previous_layer_hash: Option<&[u8
     }
     let digest = sha1(&hasher_input);
 
-    let mut round2 = digest.clone();
+    // Python: one hasher seeded with the round-1 digest, then every
+    // overlay_files entry streamed into it (layers.py:65-71).
+    let mut hasher2 = {
+        let mut h = Sha1::new();
+        h.update(&digest);
+        h
+    };
     for entry in &part.overlay_files {
-        let mut with_entry = round2.clone();
-        with_entry.extend_from_slice(entry.as_bytes());
-        round2 = sha1(&with_entry);
+        hasher2.update(entry.as_bytes());
     }
+    let round2 = hasher2.finalize().to_vec();
     // Python: new hasher seeded with digest, then script/override text.
     // Python: one hasher seeded with the round-2 digest, then script
     // and override streamed into the same hasher.
@@ -626,6 +631,29 @@ fn load_layer_hash(
     None
 }
 
+/// Save the part layer validation hash to persistent state
+/// (mirrors `LayerHash.save`, layers.py:95-99).
+pub fn save_layer_hash(
+    _part_name: &str,
+    state_dir: &std::path::Path,
+    digest: &[u8],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(state_dir)?;
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(state_dir.join("layer_hash"), hex)
+}
+
+/// Load a part layer validation hash (mirrors `LayerHash.load`).
+pub fn load_layer_hash_file(_part_name: &str, state_dir: &std::path::Path) -> Option<Vec<u8>> {
+    let path = state_dir.join("layer_hash");
+    let hex_string = std::fs::read_to_string(path).ok()?;
+    let hex_string = hex_string.lines().next().unwrap_or("");
+    (0..hex_string.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex_string[i..i + 2], 16).ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,6 +684,40 @@ mod tests {
         let hash = compute_layer_hash(&params, Some(b"previous"));
         let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, "ff3fc677adfe81e9840207b00fce42e8d8314a6e");
+    }
+
+    #[test]
+    fn layer_hash_round_two_streams_all_files() {
+        // Verified against Python: multiple overlay_files stream into ONE
+        // SHA-1 pass (the old code re-hashed per entry and diverged with
+        // != 1 entries).
+        let params = OverlayParams {
+            overlay_packages: vec!["pkg1".to_string()],
+            overlay_recommended_packages: vec![],
+            overlay_files: vec![
+                "file1".to_string(),
+                "file2".to_string(),
+                "file3".to_string(),
+            ],
+            overlay_script: None,
+            override_overlay: None,
+        };
+        let hash = compute_layer_hash(&params, Some(b"previous"));
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "6986441076c49c2873a01d49e4a213a751af8bea");
+
+        // Zero overlay files: Python still hashes the digest
+        // (sha1(digest)), it does not pass it through.
+        let params = OverlayParams {
+            overlay_packages: vec![],
+            overlay_recommended_packages: vec![],
+            overlay_files: vec![],
+            overlay_script: None,
+            override_overlay: None,
+        };
+        let hash = compute_layer_hash(&params, Some(b"previous"));
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "65e053510c4589cf364d251e3b787f5a244089a3");
     }
 
     fn part(name: &str) -> SequencerPart {

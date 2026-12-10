@@ -21,6 +21,7 @@ pub mod permissions;
 pub mod planner_helpers;
 pub mod project_vars;
 mod register_submodules;
+pub mod scriptlets;
 pub mod sequencer;
 pub mod state_codec_py;
 pub mod state_manager;

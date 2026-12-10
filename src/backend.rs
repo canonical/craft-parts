@@ -96,6 +96,12 @@ pub trait LifecycleBackend {
     fn unpack_stage_packages(&self, part_name: &str) -> Result<(), PartsError>;
     /// Read the origin stage package xattr for a primed file.
     fn read_origin_stage_package(&self, path: &Path) -> Result<Option<String>, PartsError>;
+    /// Validate the part's build environment (plugin validator).
+    fn verify_plugin_environment(&self, part_name: &str) -> Result<(), PartsError>;
+    /// Cut build slices and update SlicesState (chisel + state).
+    fn cut_build_slices(&self) -> Result<(), PartsError>;
+    /// Reapply the part's overlay layer (clean + repopulate, keeping state).
+    fn reapply_overlay(&self, part_name: &str) -> Result<(), PartsError>;
     /// Merge a skipped action's project vars into the live project info.
     fn update_project_vars(
         &self,
@@ -205,6 +211,15 @@ impl LifecycleBackend for NullBackend {
     }
     fn read_origin_stage_package(&self, _path: &Path) -> Result<Option<String>, PartsError> {
         Ok(None)
+    }
+    fn verify_plugin_environment(&self, _part_name: &str) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn cut_build_slices(&self) -> Result<(), PartsError> {
+        Ok(())
+    }
+    fn reapply_overlay(&self, _part_name: &str) -> Result<(), PartsError> {
+        Ok(())
     }
     fn update_project_vars(
         &self,

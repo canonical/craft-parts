@@ -512,6 +512,155 @@ pub fn clean_shared_overlay(
     clean_migrated_files(&files, &directories, shared_dir);
 }
 
+// ---------------------------------------------------------------------------
+// Layer squashing (_Squasher from part_handler.py)
+// ---------------------------------------------------------------------------
+
+/// Migrates layered content, mirroring `part_handler._Squasher`.
+/// Content from the default partition can be distributed to other
+/// partitions per the filesystem mounts.
+pub struct Squasher {
+    pub partition: String,
+    default_partition: Option<String>,
+    filesystem_mount: Option<FilesystemMountSpec>,
+    pub migrated_files: BTreeMap<String, BTreeMap<String, String>>,
+    pub migrated_directories: BTreeMap<String, BTreeMap<String, String>>,
+    distributed_paths: BTreeSet<String>,
+}
+
+/// A filesystem-mounts entry: (mount, device-partition).
+#[derive(Debug, Clone)]
+pub struct FilesystemMountSpec {
+    pub mounts: Vec<(String, String)>,
+}
+
+impl Squasher {
+    pub fn new(
+        partition: &str,
+        default_partition: Option<&str>,
+        filesystem_mount: Option<FilesystemMountSpec>,
+    ) -> Squasher {
+        Squasher {
+            partition: partition.to_string(),
+            default_partition: default_partition.map(str::to_string),
+            filesystem_mount,
+            migrated_files: BTreeMap::new(),
+            migrated_directories: BTreeMap::new(),
+            distributed_paths: BTreeSet::new(),
+        }
+    }
+
+    /// Migrate layered content from srcdir to the destination directories.
+    /// Layers are processed by the caller in reverse (top to bottom).
+    pub fn migrate(
+        &mut self,
+        srcdir: &Path,
+        destdirs: &BTreeMap<String, PathBuf>,
+    ) -> Result<(), crate::lifecycle_error::PartsError> {
+        if Some(self.partition.as_str()) == self.default_partition.as_deref() {
+            let Some(fs_mount) = self.filesystem_mount.clone() else {
+                return Ok(());
+            };
+            // Mirrors `for entry in reversed(self._filesystem_mount)`:
+            // process entries bottom-up.
+            for (mount, dst_partition) in fs_mount.mounts.iter().rev() {
+                let sub_path = mount.trim_start_matches('/');
+                let destdir = destdirs.get(dst_partition).cloned().ok_or(
+                    crate::lifecycle_error::PartsError::CopyIo {
+                        message: format!("missing dest dir for partition {dst_partition:?}"),
+                    },
+                )?;
+                self.migrate_one(srcdir, &destdir, sub_path, dst_partition)?;
+                if !sub_path.is_empty() {
+                    self.distributed_paths.insert(sub_path.to_string());
+                }
+            }
+        } else {
+            // Same-partition migration, ignoring the filesystem mounts.
+            let partition = self.partition.clone();
+            if let Some(destdir) = destdirs.get(&partition).cloned() {
+                self.migrate_one(srcdir, &destdir, "", &partition)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn migrate_one(
+        &mut self,
+        srcdir: &Path,
+        destdir: &Path,
+        sub_path: &str,
+        dst_partition: &str,
+    ) -> Result<(), crate::lifecycle_error::PartsError> {
+        let src_with_sub = if sub_path.is_empty() {
+            srcdir.to_path_buf()
+        } else {
+            srcdir.join(sub_path)
+        };
+        let (visible_files, visible_dirs) =
+            crate::migration::visible_in_layer(&src_with_sub, destdir);
+
+        let files = self.filter_already_distributed(visible_files);
+        let dirs = self.filter_already_distributed(visible_dirs);
+
+        // Python: migrate_files(..., oci_translation=True) — converts
+        // overlayfs whiteouts/opaque dirs to OCI markers.
+        let (layer_files, layer_dirs) = crate::migration::migrate_files(
+            &files,
+            &dirs,
+            &src_with_sub,
+            destdir,
+            false, // missing_ok
+            false, // follow_symlinks
+            true,  // oci_translation
+            None,
+            &[],
+        )?;
+
+        // Record migrated content under the destination partition, keyed
+        // by source-relative path.
+        let file_map = self
+            .migrated_files
+            .entry(dst_partition.to_string())
+            .or_default();
+        for f in layer_files {
+            let src_path = if sub_path.is_empty() {
+                f.clone()
+            } else {
+                format!("{sub_path}/{f}")
+            };
+            file_map.insert(src_path, f);
+        }
+        let dir_map = self
+            .migrated_directories
+            .entry(dst_partition.to_string())
+            .or_default();
+        for d in layer_dirs {
+            let src_path = if sub_path.is_empty() {
+                d.clone()
+            } else {
+                format!("{sub_path}/{d}")
+            };
+            dir_map.insert(src_path, d);
+        }
+        Ok(())
+    }
+
+    fn filter_already_distributed(&self, visible: BTreeSet<String>) -> BTreeSet<String> {
+        if self.distributed_paths.is_empty() {
+            return visible;
+        }
+        visible
+            .into_iter()
+            .filter(|content| {
+                !self.distributed_paths.iter().any(|dp| {
+                    crate::migration::already_distributed(Path::new(content), Path::new(dp))
+                })
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
