@@ -247,8 +247,6 @@ class TestLifecycleManager:
         assert raised.value.part_name == "test-part"
 
     def test_part_initialization(self, new_dir, mocker):
-        mock_seq = mocker.patch("craft_parts.sequencer.Sequencer")
-
         lf = lifecycle_manager.LifecycleManager(
             self._data,
             application_name="test_manager",
@@ -264,35 +262,6 @@ class TestLifecycleManager:
         assert part.name == "foo"
         assert part.plugin_name == "nil"
         assert isinstance(part.plugin_properties, nil_plugin.NilPluginProperties)
-
-        mock_seq.assert_called_once_with(
-            part_list=lf._part_list,
-            project_info=lf.project_info,
-            ignore_outdated=["bar.*", "foo.*"],
-            base_layer_hash=None,
-        )
-
-    def test_sequencer_creation(self, new_dir, mocker):
-        mock_sequencer = mocker.patch("craft_parts.sequencer.Sequencer")
-
-        lifecycle_manager.LifecycleManager(
-            self._data,
-            application_name="test_manager",
-            cache_dir=new_dir,
-            ignore_local_sources=["ign1", "ign2"],
-            ignore_outdated=["ign3"],
-            custom="foo",
-            **self._lcm_kwargs,
-        )
-
-        assert mock_sequencer.mock_calls == [
-            call(
-                part_list=[ANY],
-                project_info=ANY,
-                ignore_outdated=["ign3", "ign1", "ign2"],
-                base_layer_hash=None,
-            )
-        ]
 
     def test_executor_creation(self, new_dir, mocker):
         mock_executor = mocker.patch("craft_parts.executor.Executor")
@@ -524,9 +493,7 @@ class TestPluginProperties:
         manager_kwargs.update(kwargs)
         return lifecycle_manager.LifecycleManager(**manager_kwargs)
 
-    def test_plugin_properties(self, new_dir, mocker):
-        mocker.patch("craft_parts.sequencer.Sequencer")
-
+    def test_plugin_properties(self, new_dir):
         lf = self._get_manager(
             new_dir,
             all_parts={
@@ -546,9 +513,7 @@ class TestPluginProperties:
             "-DTEST_PARAMETER"
         ]
 
-    def test_fallback_plugin_name(self, new_dir, mocker):
-        mocker.patch("craft_parts.sequencer.Sequencer")
-
+    def test_fallback_plugin_name(self, new_dir):
         lf = self._get_manager(
             new_dir,
             all_parts={

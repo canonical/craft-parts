@@ -19,15 +19,20 @@ use crate::steps::Step;
 #[derive(Debug, Clone)]
 pub struct StateWrapper {
     pub state: StepStateData,
-    /// The state file's mtime (ns) at load time; updates bump it to "now".
-    pub timestamp: std::time::SystemTime,
+    /// Ordering serial (Python: `_StateWrapper.serial`): loaded states
+    /// get the state file's mtime_ns; synthetic states created during
+    /// planning get monotonically increasing serials past the last
+    /// loaded one. Wall-clock "now" would make synthetics compare as
+    /// newer than every loaded state regardless of planning order,
+    /// which breaks the dependency-dirty comparisons.
+    pub serial: u128,
     /// Whether the step has been marked updated during this plan run.
     pub step_updated: bool,
 }
 
 impl StateWrapper {
     fn is_newer_than(&self, other: &StateWrapper) -> bool {
-        self.timestamp > other.timestamp
+        self.serial > other.serial
     }
 }
 
@@ -130,19 +135,14 @@ pub struct StateDb {
 }
 
 impl StateDb {
-    pub fn wrap_state(
-        &mut self,
-        part_name: &str,
-        state: StepStateData,
-        timestamp: std::time::SystemTime,
-    ) {
+    pub fn wrap_state(&mut self, part_name: &str, state: StepStateData, serial: u128) {
         let key = (part_name.to_string(), state.step());
         let updated = self.db.get(&key).map(|w| w.step_updated).unwrap_or(false);
         self.db.insert(
             key,
             StateWrapper {
                 state,
-                timestamp,
+                serial,
                 step_updated: updated,
             },
         );
@@ -168,15 +168,26 @@ impl StateDb {
         self.db.remove(&(part_name.to_string(), step));
     }
 
-    /// Rewrap: bump the state's timestamp (and optionally the updated
-    /// flag), mirroring `_StateDB.rewrap`.
+    /// Rewrap: bump the state's serial past all current ones (and
+    /// optionally the updated flag), mirroring `_StateDB.rewrap`.
     pub fn rewrap(&mut self, part_name: &str, step: Step, step_updated: bool) {
+        let next = self.next_serial();
         if let Some(wrapper) = self.db.get_mut(&(part_name.to_string(), step)) {
-            wrapper.timestamp = now();
+            wrapper.serial = next;
             if step_updated {
                 wrapper.step_updated = true;
             }
         }
+    }
+
+    /// The next serial past all tracked ones.
+    pub fn next_serial(&self) -> u128 {
+        self.db
+            .values()
+            .map(|w| w.serial)
+            .max()
+            .map(|m| m.saturating_add(1))
+            .unwrap_or(0)
     }
 
     pub fn is_step_updated(&self, part_name: &str, step: Step) -> bool {
@@ -187,8 +198,12 @@ impl StateDb {
     }
 }
 
-pub fn now() -> std::time::SystemTime {
-    std::time::SystemTime::now()
+/// Convert a SystemTime to its nanoseconds since epoch (the state file's
+/// mtime, used as the initial serial for loaded states).
+pub fn systemtime_nanos(t: &std::time::SystemTime) -> u128 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 /// The part snapshot consumed by the state manager.
@@ -225,6 +240,7 @@ pub struct StateManager {
     /// Outdatedness callback for the PULL step (source handler), injected
     /// by the caller; returns (files, dirs) when the source is outdated.
     source_check: SourceCheckFn,
+    overlay_enabled: bool,
 }
 
 impl StateManager {
@@ -233,6 +249,7 @@ impl StateManager {
         project_options: crate::project_vars::ProjectOptions,
         state_files: &[(String, Step, PathBuf, std::time::SystemTime, String)],
         source_check: SourceCheckFn,
+        overlay_enabled: bool,
     ) -> Result<Self, PartsError> {
         let mut manager = StateManager {
             state_db: StateDb::default(),
@@ -240,6 +257,7 @@ impl StateManager {
             parts: parts.iter().map(|p| (p.name.clone(), p.clone())).collect(),
             dirty_report_cache: std::cell::RefCell::new(BTreeMap::new()),
             source_check,
+            overlay_enabled,
         };
 
         // Load states in state-file timestamp order (mirrors
@@ -248,12 +266,13 @@ impl StateManager {
         sorted.sort_by_key(|(_, _, _, mtime, _)| *mtime);
         for (part_name, step, _path, mtime, yaml_text) in sorted {
             if let Some(state) = parse_state(step, &yaml_text)? {
+                let serial = systemtime_nanos(&mtime);
                 manager.state_db.set(
                     &part_name,
                     step,
                     StateWrapper {
                         state,
-                        timestamp: mtime,
+                        serial,
                         step_updated: false,
                     },
                 );
@@ -413,7 +432,9 @@ impl StateManager {
                 Some(dep_stw) => dep_stw.is_newer_than(stw),
                 None => true,
             };
-            if dependency_changed || self.should_step_run(&dependency, dep_prerequisite, true) {
+            if dependency_changed
+                || self.should_step_run(&dependency, dep_prerequisite, self.overlay_enabled)
+            {
                 changed_dependencies.push((dependency.clone(), dep_prerequisite));
             }
         }
@@ -641,7 +662,7 @@ mod tests {
             "p1".to_string(),
             Step::Pull,
             PathBuf::from("/tmp/x"),
-            now(),
+            std::time::SystemTime::now(),
             pull_yaml("plugin: nil"),
         )];
         StateManager::new(
@@ -649,6 +670,7 @@ mod tests {
             Default::default(),
             &state_files,
             Box::new(|_, _| None),
+            false,
         )
         .unwrap()
     }

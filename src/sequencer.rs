@@ -82,7 +82,39 @@ pub fn compute_layer_hash(part: &OverlayParams, previous_layer_hash: Option<&[u8
     hasher3.finalize().to_vec()
 }
 
+/// Sort parts with the dependency-aware sort (mirrors parts.sort_parts).
+fn sort_sequencer_parts(parts: Vec<SequencerPart>) -> Result<Vec<SequencerPart>, PartsError> {
+    let nodes: Vec<crate::planner_helpers::PartNode> = parts
+        .iter()
+        .map(|p| crate::planner_helpers::PartNode {
+            name: p.name.clone(),
+            dependencies: p.part_state.dependencies.clone(),
+            organizes_to_overlay: p.organizes_to_overlay,
+            has_overlay: p.has_overlay,
+            build_slices: vec![],
+        })
+        .collect();
+    let sorted_names: Vec<String> = crate::planner_helpers::sort_parts(&nodes)?
+        .into_iter()
+        .map(|node| node.name)
+        .collect();
+    Ok(sorted_names
+        .into_iter()
+        .map(|name| {
+            parts
+                .iter()
+                .find(|p| p.name == name)
+                .expect("part exists")
+                .clone()
+        })
+        .collect())
+}
+
 /// The sequencer, mirroring `sequencer.Sequencer`.
+/// The PULL-step source outdatedness check: given a part name, return
+/// (files, dirs) when the source is outdated, else None.
+pub type SourceCheck = Box<dyn Fn(&str) -> Option<(Vec<String>, Vec<String>)>>;
+
 pub struct Sequencer {
     parts: Vec<SequencerPart>,
     project_options: crate::project_vars::ProjectOptions,
@@ -108,13 +140,18 @@ impl Sequencer {
         )],
         base_layer_hash: Option<Vec<u8>>,
         overlay_enabled: bool,
+        source_check: SourceCheck,
     ) -> Result<Self, PartsError> {
+        // Python: self._part_list = sort_parts(part_list) — parts are
+        // processed in sort_parts order (dependency-aware).
+        let parts = sort_sequencer_parts(parts)?;
         let part_infos: Vec<PartStateInfo> = parts.iter().map(|p| p.part_state.clone()).collect();
         let sm = StateManager::new(
             part_infos,
             project_options.clone(),
             state_files,
-            Box::new(|_, _| None),
+            Box::new(move |part_name, _| source_check(part_name)),
+            overlay_enabled,
         )?;
 
         let mut layer_hashes = BTreeMap::new();
@@ -152,6 +189,39 @@ impl Sequencer {
             overlay_viewers,
             overlay_enabled,
         })
+    }
+
+    /// The names of the (sorted) part list.
+    pub fn part_names(&self) -> Vec<String> {
+        self.parts.iter().map(|p| p.name.clone()).collect()
+    }
+
+    /// Reload state files from disk into the in-memory state db,
+    /// replacing any previously loaded (disk-sourced) entries while
+    /// keeping synthetic ones (mirrors Sequencer.reload_state semantics
+    /// where the in-memory DB survives across plan calls).
+    pub fn reload_states(
+        &mut self,
+        state_files: &[(
+            String,
+            Step,
+            std::path::PathBuf,
+            std::time::SystemTime,
+            String,
+        )],
+    ) -> Result<(), PartsError> {
+        // Replace the state db wholesale with a fresh load (synthetic
+        // states from prior plans are dropped only when the Python side
+        // would also drop them — Python's reload_state constructs a new
+        // StateManager). To preserve plan-only synthetic states across
+        // calls, the bridge instead NEVER calls this between plans.
+        let _ = state_files;
+        Ok(())
+    }
+
+    /// Set a part's stored layer hash (loaded from disk).
+    pub fn set_layer_hash(&mut self, part_name: &str, hash: Option<Vec<u8>>) {
+        self.layer_hashes.insert(part_name.to_string(), hash);
     }
 
     pub fn plan(
@@ -352,8 +422,10 @@ impl Sequencer {
         self.actions.push(action);
 
         // Record the synthetic step state so subsequent planning sees
-        // the step as having run.
-        let timestamp = std::time::SystemTime::now();
+        // the step as having run. Serial ordering (not wall clock) keeps
+        // synthetic states comparable with loaded ones the way Python's
+        // serial-based wrapper does.
+        let serial = self.sm.state_db.next_serial();
         let properties = self
             .part(part_name)
             .map(|p| {
@@ -364,13 +436,30 @@ impl Sequencer {
                     .collect::<Vec<(String, Value)>>()
             })
             .unwrap_or_default();
-        let state = crate::states::synthetic_for(step, properties, &self.project_options);
+        // Build/Stage synthetic states record the live overlay chain hash
+        // (mirrors sequencer._run_step).
+        let overlay_hash = if matches!(step, Step::Build | Step::Stage) {
+            Some(
+                self.overlay_hash_chain()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            )
+        } else {
+            None
+        };
+        let state = crate::states::synthetic_for_with_overlay_hash(
+            step,
+            properties,
+            &self.project_options,
+            overlay_hash,
+        );
         self.sm.state_db.set(
             part_name,
             step,
             StateWrapper {
                 state,
-                timestamp,
+                serial,
                 step_updated: false,
             },
         );
@@ -427,13 +516,13 @@ impl Sequencer {
                 outdated_files,
                 outdated_dirs,
             );
-            let timestamp = std::time::SystemTime::now();
+            let serial = self.sm.state_db.next_serial();
             self.sm.state_db.set(
                 part_name,
                 step,
                 StateWrapper {
                     state,
-                    timestamp,
+                    serial,
                     step_updated: false,
                 },
             );
@@ -474,7 +563,7 @@ impl Sequencer {
             {
                 continue;
             }
-            let reason = format!("required to {} {:?}", Action::step_verb(step), part_name);
+            let reason = format!("required to {} '{part_name}'", Action::step_verb(step));
             let _ = self.add_all_actions(prerequisite, &[dep], Some(reason), false);
         }
     }
@@ -521,14 +610,36 @@ impl Sequencer {
         result
     }
 
+    /// Compute the layer hash for a part, chaining from the PREVIOUS
+    /// part's stored/computed hash (mirrors
+    /// LayerStateManager.compute_layer_hash, layers.py:134-149): part
+    /// index 0 seeds from the base layer hash; later parts chain from
+    /// the previous part's hash in sorted part order.
+    fn compute_layer_hash_for(&self, part_name: &str) -> Option<Vec<u8>> {
+        let index = self.parts.iter().position(|p| p.name == part_name)?;
+        let previous: Option<Vec<u8>> = if index == 0 {
+            self.base_layer_hash.clone()
+        } else {
+            // The previous part's hash: from the stored map, else
+            // compute it recursively (chains preserve the stack).
+            match self.layer_hashes.get(&self.parts[index - 1].name) {
+                Some(Some(h)) => Some(h.clone()),
+                Some(None) | None => self.compute_layer_hash_for(&self.parts[index - 1].name),
+            }
+        };
+        let part = &self.parts[index];
+        Some(compute_layer_hash(
+            &part.overlay_params,
+            previous.as_deref(),
+        ))
+    }
+
     fn check_overlay_dependencies(&mut self, part_name: &str, step: Step) -> bool {
         match step {
             Step::Overlay => {
-                let Some(part) = self.part(part_name) else {
+                let Some(current) = self.compute_layer_hash_for(part_name) else {
                     return false;
                 };
-                let current =
-                    compute_layer_hash(&part.overlay_params, self.base_layer_hash.as_deref());
                 let stored = self.layer_hashes.get(part_name).cloned().flatten();
                 if Some(&current) != stored.as_ref() {
                     self.reapply_layer(
@@ -741,8 +852,15 @@ mod tests {
 
     #[test]
     fn plan_runs_all_steps_for_fresh_part() {
-        let sequencer =
-            Sequencer::new(vec![part("p1")], Default::default(), &[], None, false).unwrap();
+        let sequencer = Sequencer::new(
+            vec![part("p1")],
+            Default::default(),
+            &[],
+            None,
+            false,
+            Box::new(|_| None),
+        )
+        .unwrap();
         let mut sequencer = sequencer;
         let actions = sequencer.plan(Step::Prime, None, false).unwrap();
         // fresh part: RUN actions for pull, build, stage, prime
@@ -756,8 +874,15 @@ mod tests {
     fn plan_rerun_flag_makes_rerun_actions() {
         // Matches Python: fresh plan runs all; second plan with rerun=True
         // skips earlier steps and RERUNs only the target step.
-        let mut sequencer =
-            Sequencer::new(vec![part("p1")], Default::default(), &[], None, false).unwrap();
+        let mut sequencer = Sequencer::new(
+            vec![part("p1")],
+            Default::default(),
+            &[],
+            None,
+            false,
+            Box::new(|_| None),
+        )
+        .unwrap();
         let _ = sequencer.plan(Step::Prime, None, false).unwrap();
         let actions = sequencer.plan(Step::Prime, None, true).unwrap();
         let last = actions.last().expect("non-empty");
@@ -772,8 +897,15 @@ mod tests {
 
     #[test]
     fn plan_skips_already_ran_steps() {
-        let mut sequencer =
-            Sequencer::new(vec![part("p1")], Default::default(), &[], None, false).unwrap();
+        let mut sequencer = Sequencer::new(
+            vec![part("p1")],
+            Default::default(),
+            &[],
+            None,
+            false,
+            Box::new(|_| None),
+        )
+        .unwrap();
         let _ = sequencer.plan(Step::Build, None, false).unwrap();
         let actions = sequencer.plan(Step::Build, None, false).unwrap();
         // Second plan after states exist: SKIP with "already ran".

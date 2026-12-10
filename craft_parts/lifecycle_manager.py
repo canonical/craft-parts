@@ -16,16 +16,18 @@
 
 """The parts lifecycle manager."""
 
+import json
 import os
 import re
 import sys
+import uuid
 from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from pydantic import ValidationError
 
-from craft_parts import errors, executor, packages, plugins, sequencer
+from craft_parts import errors, executor, packages, plugins, snapshot
 from craft_parts.actions import Action
 from craft_parts.dirs import ProjectDirs
 from craft_parts.features import Features
@@ -227,16 +229,11 @@ class LifecycleManager:
             ignore_outdated = []
         if ignore_local_sources is not None:
             ignore_outdated.extend(ignore_local_sources)
+        self._ignore_outdated = ignore_outdated
 
         self._part_list = part_list
         self._application_name = application_name
         self._target_arch = project_info.target_arch
-        self._sequencer = sequencer.Sequencer(
-            part_list=self._part_list,
-            project_info=project_info,
-            ignore_outdated=ignore_outdated,
-            base_layer_hash=layer_hash,
-        )
         self._executor = executor.Executor(
             part_list=self._part_list,
             project_info=project_info,
@@ -250,6 +247,10 @@ class LifecycleManager:
             build_environment=build_environment,
         )
         self._project_info = project_info
+        # Raw bytes of the overlay base layer hash for the Rust planner.
+        self._base_layer_hash = base_layer_hash
+        # Unique id linking this manager to its Rust planning session.
+        self._session_id = uuid.uuid4().hex
         # pylint: enable=too-many-locals
 
     @property
@@ -297,11 +298,26 @@ class LifecycleManager:
         :return: The list of :class:`Action` objects that should be executed in
             order to reach the target step for the specified parts.
         """
-        return self._sequencer.plan(target_step, part_names, rerun=rerun)
+        return snapshot.plan_with_rust(
+            self._part_list,
+            target_step,
+            rerun=rerun,
+            part_names=list(part_names) if part_names else None,
+            project_vars_json=json.dumps(self._project_info.project_vars.marshal()),
+            project_vars_part_name=self._project_info._project_vars_part_name,  # noqa: SLF001
+            overlay_enabled=Features().enable_overlay,
+            base_layer_hash=self._base_layer_hash,
+            work_dir=self._project_info.dirs.work_dir,
+            ignore_outdated=self._ignore_outdated,
+            session_id=self._session_id,
+        )
 
     def reload_state(self) -> None:
-        """Reload the ephemeral state from disk."""
-        self._sequencer.reload_state()
+        """Reload the ephemeral state from disk.
+
+        The Rust planner loads state from disk on every call, so there
+        is no in-memory state to reload.
+        """
 
     def action_executor(self) -> executor.ExecutionContext:
         """Return a context manager for action execution."""

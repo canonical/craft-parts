@@ -1,0 +1,449 @@
+//! PyO3 bridge for the lifecycle engine's public planning API.
+//!
+//! Phase 5: LifecycleManager-facing entry points. `plan_actions` takes a
+//! plain-data snapshot of the project (parts, states, options) and returns
+//! the planned `Action` list, converted to Python `Action`/`ActionType`
+//! objects at the caller. The Python LifecycleManager builds the
+//! snapshot; live plugin/source operations stay behind LifecycleBackend.
+
+use pyo3::exceptions::PyValueError;
+
+use pyo3::prelude::*;
+use pyo3::types::PyList;
+
+use crate::actions::Action;
+
+thread_local! {
+    static SEQUENCER_CACHE: std::cell::RefCell<Option<(String, Sequencer)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Source-outdated results for the current plan call: the Sequencer's
+/// source_check closure reads this so cached sessions see fresh data
+/// on every plan() (Python re-checks sources per plan call).
+fn source_outdated_thread_map() -> SourceOutdatedMap {
+    SOURCE_OUTDATED_MAP.with(|m| m.borrow().clone())
+}
+
+/// Per-plan-call source outdatedness (part → (files, dirs)).
+type SourceOutdatedMap = std::collections::BTreeMap<String, (Vec<String>, Vec<String>)>;
+
+thread_local! {
+    static SOURCE_OUTDATED_MAP: std::cell::RefCell<SourceOutdatedMap> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+use crate::lifecycle_error::PartsError;
+use crate::sequencer::{OverlayParams, Sequencer, SequencerPart};
+use crate::state_manager::PartStateInfo;
+use crate::steps::Step;
+
+/// A single part's planning snapshot from Python.
+#[derive(Clone)]
+pub struct PartSnapshot {
+    pub name: String,
+    /// The MERGED part properties (spec.marshal() + plugin marshal +
+    /// build-slices union), mirroring get_part_properties.
+    pub properties_json: serde_json::Value,
+    pub organizes_to_overlay: bool,
+    pub has_overlay: bool,
+    pub dependencies: Vec<String>,
+    pub plugin_pull_properties: Vec<String>,
+    pub plugin_build_properties: Vec<String>,
+    pub overlay: OverlayParams,
+}
+
+impl PartSnapshot {
+    fn to_sequencer_part(&self) -> SequencerPart {
+        let properties: std::collections::BTreeMap<String, serde_json::Value> = self
+            .properties_json
+            .as_object()
+            .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        let plugin_properties = [
+            ("pull".to_string(), self.plugin_pull_properties.clone()),
+            ("build".to_string(), self.plugin_build_properties.clone()),
+        ]
+        .into_iter()
+        .collect();
+        SequencerPart {
+            name: self.name.clone(),
+            organizes_to_overlay: self.organizes_to_overlay,
+            has_overlay: self.has_overlay,
+            overlay_params: self.overlay.clone(),
+            part_state: PartStateInfo {
+                name: self.name.clone(),
+                properties,
+                plugin_properties,
+                dependencies: self.dependencies.clone(),
+                organizes_to_overlay: self.organizes_to_overlay,
+                has_overlay: self.has_overlay,
+            },
+        }
+    }
+}
+
+/// The snapshot entry point: plan actions for a project snapshot.
+#[pyfunction(signature = (
+    parts,
+    target_step,
+    project_vars_part_name,
+    project_vars,
+    state_files,
+    overlay_enabled,
+    rerun = false,
+    part_names = None,
+    base_layer_hash = None,
+    state_dir = None,
+    source_outdated = None,
+    session_id = ""
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn plan_actions(
+    py: Python<'_>,
+    parts: &Bound<'_, PyList>,
+    target_step: &str,
+    project_vars_part_name: Option<&str>,
+    project_vars: &str,
+    state_files: Vec<(String, String, String, i64)>, // (part, step, yaml, mtime_ns)
+    overlay_enabled: bool,
+    rerun: bool,
+    part_names: Option<Vec<String>>,
+    base_layer_hash: Option<Vec<u8>>,
+    state_dir: Option<String>,
+    source_outdated: Option<Vec<(String, Vec<String>, Vec<String>)>>,
+    session_id: &str,
+) -> PyResult<Vec<pyo3::Py<pyo3::PyAny>>> {
+    let target = Step::from_name(target_step)
+        .ok_or_else(|| PyValueError::new_err(format!("invalid step {target_step:?}")))?;
+
+    // Convert parts (list of snapshot dicts) into SequencerParts.
+    let mut sequencer_parts: Vec<SequencerPart> = Vec::new();
+    for item in parts.iter() {
+        let part = part_snapshot_from_py(&item)?;
+        sequencer_parts.push(part.to_sequencer_part());
+    }
+
+    // Project vars JSON -> ProjectVarInfo via the states module's parser.
+    let vars_json: serde_json::Value = serde_json::from_str(project_vars)
+        .map_err(|err| PyValueError::new_err(format!("invalid project vars: {err}")))?;
+    let options = crate::project_vars::ProjectOptions {
+        project_vars_part_name: project_vars_part_name.map(str::to_string),
+        project_vars: crate::project_vars::ProjectVarInfo::from_marshaled(&vars_json)
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+
+    // State files: (part_name, step_name, yaml_text, mtime_ns) 4-tuples.
+    let mut state_specs: Vec<(
+        String,
+        Step,
+        std::path::PathBuf,
+        std::time::SystemTime,
+        String,
+    )> = Vec::new();
+    for (part_name, step_name, yaml_text, mtime_ns) in state_files {
+        let Some(step) = Step::from_name(&step_name) else {
+            return Err(PyValueError::new_err(format!(
+                "invalid step in state file list: {step_name:?}"
+            )));
+        };
+        let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(mtime_ns.max(0) as u64);
+        state_specs.push((part_name, step, std::path::PathBuf::new(), mtime, yaml_text));
+    }
+
+    // Source outdatedness computed Python-side (per-part (files, dirs)).
+    let source_map: std::collections::BTreeMap<String, (Vec<String>, Vec<String>)> =
+        source_outdated
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, files, dirs)| (name, (files, dirs)))
+            .collect();
+
+    // Sequencer sessions are cached per work_dir: Python's Sequencer
+    // keeps its StateManager in memory across plan() calls, so synthetic
+    // states (plan-time overlays/builds) survive; reloading from disk
+    // on every call would drop them (mirrors sequencer.py reload_state
+    // being an explicit operation, not implicit).
+    SOURCE_OUTDATED_MAP.with(|m| {
+        *m.borrow_mut() = source_map.clone();
+    });
+    let cache_key = if session_id.is_empty() {
+        state_dir.clone().unwrap_or_default()
+    } else {
+        format!("{session_id}:{session_id}")
+    };
+    let cached: Option<(String, Sequencer)> = SEQUENCER_CACHE.with(|c| c.borrow_mut().take());
+    let mut sequencer = match cached {
+        Some((key, seq)) if key == cache_key => seq,
+        _ => Sequencer::new(
+            sequencer_parts,
+            options,
+            &state_specs,
+            base_layer_hash,
+            overlay_enabled,
+            Box::new(|part_name| source_outdated_thread_map().get(part_name).cloned()),
+        )
+        .map_err(map_parts_error)?,
+    };
+
+    // Load stored layer hashes for overlay planning (parts/<name>/state/
+    // layer_hash under state_dir).
+    if let Some(state_dir) = &state_dir {
+        for name in sequencer.part_names() {
+            let hash = crate::sequencer::load_layer_hash_file(
+                &name,
+                &std::path::Path::new(state_dir)
+                    .join("parts")
+                    .join(&name)
+                    .join("state"),
+            );
+            sequencer.set_layer_hash(&name, hash);
+        }
+    }
+
+    let actions = sequencer
+        .plan(target, part_names.as_deref(), rerun)
+        .map_err(map_parts_error)?;
+
+    SEQUENCER_CACHE.with(|c| {
+        *c.borrow_mut() = Some((cache_key, sequencer));
+    });
+
+    // Convert to Python Action objects.
+    let mut py_actions = Vec::new();
+    for action in actions {
+        py_actions.push(action_to_py(py, action)?);
+    }
+    Ok(py_actions)
+}
+
+fn map_parts_error(err: PartsError) -> PyErr {
+    PyValueError::new_err(format!("{err}"))
+}
+
+fn action_to_py(py: Python<'_>, action: Action) -> PyResult<pyo3::Py<pyo3::PyAny>> {
+    let actions = py.import("craft_parts.actions")?;
+    let action_cls = actions.getattr("Action")?;
+    let action_type_cls = actions.getattr("ActionType")?;
+    let step_cls = py.import("craft_parts.steps")?.getattr("Step")?;
+    // Step is an IntEnum: construct from its integer value.
+    let py_step = step_cls.call((action.step as i32,), None)?;
+    // ActionType is an IntEnum: construct from its integer value.
+    let py_action_type = action_type_cls.call((action.action_type as i32,), None)?;
+    let project_vars = project_vars_to_py(py, &action.project_vars)?;
+    let properties = {
+        let props_cls = actions.getattr("ActionProperties")?;
+        let props_kwargs = pyo3::types::PyDict::new(py);
+        if let Some(changed_files) = action.properties.changed_files {
+            props_kwargs.set_item("changed_files", changed_files)?;
+        } else {
+            props_kwargs.set_item("changed_files", py.None())?;
+        }
+        if let Some(changed_dirs) = action.properties.changed_dirs {
+            props_kwargs.set_item("changed_dirs", changed_dirs)?;
+        } else {
+            props_kwargs.set_item("changed_dirs", py.None())?;
+        }
+        props_cls.call((), Some(&props_kwargs))?
+    };
+    let py_action = action_cls.call((action.part_name, py_step, py_action_type), None)?;
+    // Set reason/project_vars/properties via dataclass replace.
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("reason", action.reason.clone())?;
+    kwargs.set_item("project_vars", &project_vars)?;
+    kwargs.set_item("properties", properties)?;
+    let dataclasses = py.import("dataclasses")?;
+    let rebuilt = dataclasses
+        .getattr("replace")?
+        .call((py_action,), Some(&kwargs))?;
+    let _ = rebuilt;
+    Ok(rebuilt.into())
+}
+
+fn project_vars_to_py(
+    py: Python<'_>,
+    info: &crate::project_vars::ProjectVarInfo,
+) -> PyResult<pyo3::Py<pyo3::PyAny>> {
+    let infos = py.import("craft_parts.infos")?;
+    let cls = infos.getattr("ProjectVarInfo")?;
+    let marshaled = info.marshal().to_string();
+    let unmarshal = cls.getattr("unmarshal")?;
+    let data: serde_json::Value = serde_json::from_str(&marshaled)
+        .map_err(|err| PyValueError::new_err(format!("project vars: {err}")))?;
+    let py_data = json_to_py(py, &data)?;
+    unmarshal.call((py_data,), None).map(Into::into)
+}
+
+fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<pyo3::Py<pyo3::PyAny>> {
+    match value {
+        serde_json::Value::Null => Ok(py.None()),
+        serde_json::Value::Bool(b) => {
+            let flag = *b;
+            let borrowed = pyo3::types::PyBool::new(py, flag);
+            let owned: pyo3::Bound<'_, pyo3::types::PyBool> = borrowed.to_owned();
+            Ok(owned.into_any().unbind())
+        }
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.into_pyobject(py)?.into_any().unbind())
+            } else {
+                Ok(n.as_f64()
+                    .unwrap_or(0.0)
+                    .into_pyobject(py)?
+                    .into_any()
+                    .unbind())
+            }
+        }
+        serde_json::Value::String(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
+        serde_json::Value::Array(items) => {
+            let list = PyList::empty(py);
+            for item in items {
+                list.append(json_to_py(py, item)?)?;
+            }
+            Ok(list.into_any().unbind())
+        }
+        serde_json::Value::Object(map) => {
+            let dict = pyo3::types::PyDict::new(py);
+            for (k, v) in map {
+                dict.set_item(k, json_to_py(py, v)?)?;
+            }
+            Ok(dict.into_any().unbind())
+        }
+    }
+}
+
+fn json_value_from_py(
+    value: &Bound<'_, PyAny>,
+) -> PyResult<std::collections::BTreeMap<String, serde_json::Value>> {
+    // Expect a mapping of primitive JSON-compatible values.
+    let dict: Bound<'_, pyo3::types::PyDict> = value
+        .extract()
+        .map_err(|_| PyValueError::new_err("properties must be a dict"))?;
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in dict.iter() {
+        let key: String = k.extract()?;
+        out.insert(key, scalar_json_from_py(&v)?);
+    }
+    Ok(out)
+}
+
+fn scalar_json_from_py(value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    use pyo3::types::PyAnyMethods;
+    if value.is_none() {
+        Ok(serde_json::Value::Null)
+    } else if let Ok(b) = value.extract::<bool>() {
+        Ok(serde_json::Value::Bool(b))
+    } else if let Ok(i) = value.extract::<i64>() {
+        Ok(serde_json::Value::Number(i.into()))
+    } else if let Ok(s) = value.extract::<String>() {
+        Ok(serde_json::Value::String(s))
+    } else if let Ok(list) = value.extract::<Bound<'_, pyo3::types::PyList>>() {
+        let mut arr = Vec::new();
+        for item in list.iter() {
+            arr.push(scalar_json_from_py(&item)?);
+        }
+        Ok(serde_json::Value::Array(arr))
+    } else if let Ok(dict) = value.extract::<Bound<'_, pyo3::types::PyDict>>() {
+        let mut obj = serde_json::Map::new();
+        for (k, v) in dict.iter() {
+            let key: String = k.extract()?;
+            obj.insert(key, scalar_json_from_py(&v)?);
+        }
+        Ok(serde_json::Value::Object(obj))
+    } else if let Ok(s) = value.extract::<String>() {
+        // Multi-line and other exotic str subclasses extract as strings.
+        Ok(serde_json::Value::String(s))
+    } else {
+        Err(PyValueError::new_err(format!(
+            "unsupported property value type: {value}"
+        )))
+    }
+}
+
+fn part_snapshot_from_py(item: &Bound<'_, PyAny>) -> PyResult<PartSnapshot> {
+    let get_str_list = |key: &str| -> PyResult<Vec<String>> {
+        match item.getattr(key) {
+            Ok(list) => {
+                let result: Vec<String> = list.extract()?;
+                Ok(result)
+            }
+            Err(_) => Ok(vec![]),
+        }
+    };
+    let name: String = item.getattr("name")?.extract()?;
+    let properties: std::collections::BTreeMap<String, serde_json::Value> =
+        json_value_from_py(&item.getattr("properties")?)?;
+    let organizes_to_overlay: bool = item
+        .getattr("organizes_to_overlay")
+        .and_then(|v| v.extract())
+        .unwrap_or(false);
+    let has_overlay: bool = item
+        .getattr("has_overlay")
+        .and_then(|v| v.extract())
+        .unwrap_or(false);
+    let dependencies = get_str_list("dependencies")?;
+    let plugin_pull_properties = get_str_list("plugin_pull_properties")?;
+    let plugin_build_properties = get_str_list("plugin_build_properties")?;
+
+    let overlay_packages = get_str_list("overlay_packages")?;
+    let overlay_recommended_packages = get_str_list("overlay_recommended_packages")?;
+    let overlay_files = get_str_list("overlay_files")?;
+    let overlay_script: Option<String> = item
+        .getattr("overlay_script")
+        .and_then(|v| v.extract())
+        .ok();
+    let override_overlay: Option<String> = item
+        .getattr("override_overlay")
+        .and_then(|v| v.extract())
+        .ok();
+
+    Ok(PartSnapshot {
+        name,
+        properties_json: serde_json::Value::Object(properties.into_iter().collect()),
+        organizes_to_overlay,
+        has_overlay,
+        dependencies,
+        plugin_pull_properties,
+        plugin_build_properties,
+        overlay: OverlayParams {
+            overlay_packages,
+            overlay_recommended_packages,
+            overlay_files,
+            overlay_script,
+            override_overlay,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_converts_to_sequencer_part() {
+        let snapshot = PartSnapshot {
+            name: "p1".to_string(),
+            properties_json: serde_json::json!({"plugin": "nil"}),
+            organizes_to_overlay: false,
+            has_overlay: false,
+            dependencies: vec![],
+            plugin_pull_properties: vec![],
+            plugin_build_properties: vec![],
+            overlay: OverlayParams::default(),
+        };
+        let part = snapshot.to_sequencer_part();
+        assert_eq!(part.name, "p1");
+        assert_eq!(
+            part.part_state.properties.get("plugin"),
+            Some(&serde_json::json!("nil"))
+        );
+    }
+}
+
+/// The Python-facing lifecycle bridge submodule
+/// (`craft_parts._rs.lifecycle`).
+#[pymodule(submodule)]
+pub mod lifecycle {
+    #[pymodule_export]
+    use super::plan_actions;
+}

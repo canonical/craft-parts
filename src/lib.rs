@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 
 pub mod actions;
 pub mod backend;
+mod bridge;
 pub mod collisions;
 mod errors;
 pub mod executor;
@@ -40,6 +41,9 @@ mod rs {
 
     #[pymodule_export]
     use crate::state_codec_py::state_codec;
+
+    #[pymodule_export]
+    use crate::bridge::lifecycle;
 
     #[pymodule_init]
     fn init(m: &Bound<'_, PyModule>) -> Result<()> {

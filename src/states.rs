@@ -468,6 +468,48 @@ pub mod yaml_value {
                         } else {
                             YamlValue::Null
                         }
+                    } else if is_unterminated_quoted(rest) {
+                        // Multi-line quoted scalar: fold continuation
+                        // lines until the closing quote.
+                        // YAML single-quoted folding: line breaks join
+                        // with a space, empty lines fold to a newline.
+                        let mut folded = rest.to_string();
+                        let mut pending_break = false;
+                        loop {
+                            if self.pos >= self.lines.len() {
+                                break;
+                            }
+                            let raw_next = self.lines[self.pos];
+                            let next = raw_next.trim();
+                            if next.is_empty() {
+                                pending_break = true;
+                                self.pos += 1;
+                                continue;
+                            }
+                            // Continuation must be more indented and not a
+                            // new key/sequence item.
+                            let next_indent = indent_of(raw_next);
+                            if next_indent <= indent
+                                || next.starts_with("- ")
+                                || split_key(next).is_some()
+                                    && !next.starts_with('\'')
+                                    && !next.starts_with('"')
+                            {
+                                break;
+                            }
+                            if pending_break {
+                                folded.push('\n');
+                                pending_break = false;
+                            } else {
+                                folded.push(' ');
+                            }
+                            folded.push_str(next);
+                            self.pos += 1;
+                            if next.ends_with('\'') || next.ends_with('"') {
+                                break;
+                            }
+                        }
+                        parse_scalar(&folded)
                     } else {
                         parse_scalar_with_tag(rest, &tag)
                     };
@@ -645,6 +687,18 @@ pub mod yaml_value {
             }
             Ok(YamlValue::Seq(items))
         }
+    }
+
+    /// Whether a scalar token opens a quote it doesn't close.
+    fn is_unterminated_quoted(s: &str) -> bool {
+        let s = s.trim();
+        if let Some(inner) = s.strip_prefix('\'') {
+            return !inner.contains('\'');
+        }
+        if let Some(inner) = s.strip_prefix('"') {
+            return !inner.contains('"');
+        }
+        false
     }
 
     fn indent_of(line: &str) -> usize {
@@ -1036,6 +1090,19 @@ pub fn synthetic_for(
     properties: Vec<(String, crate::yaml_emitter::Value)>,
     options: &crate::project_vars::ProjectOptions,
 ) -> StepStateData {
+    synthetic_for_with_overlay_hash(step, properties, options, None)
+}
+
+/// Like `synthetic_for`, but records the live overlay chain hash on
+/// Build/Stage states (Python `_run_step` writes
+/// `overlay_hash=self._layer_state.get_overlay_hash().hex()`).
+#[allow(clippy::too_many_arguments)]
+pub fn synthetic_for_with_overlay_hash(
+    step: Step,
+    properties: Vec<(String, crate::yaml_emitter::Value)>,
+    options: &crate::project_vars::ProjectOptions,
+    overlay_hash: Option<String>,
+) -> StepStateData {
     let base = crate::states::MigrationState {
         part_properties: properties,
         project_options: options.clone(),
@@ -1052,13 +1119,13 @@ pub fn synthetic_for(
         Step::Build => StepStateData::Build(BuildState {
             base,
             assets: Default::default(),
-            overlay_hash: None,
+            overlay_hash: overlay_hash.clone(),
         }),
         Step::Stage => StepStateData::Stage(StageState {
             base,
             backstage_files: vec![],
             backstage_directories: vec![],
-            overlay_hash: None,
+            overlay_hash: overlay_hash.clone(),
         }),
         Step::Prime => StepStateData::Prime(PrimeState {
             base,
