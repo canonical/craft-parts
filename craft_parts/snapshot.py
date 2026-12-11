@@ -26,16 +26,12 @@ import logging
 from typing import TYPE_CHECKING
 
 from craft_parts._rs.lifecycle import plan_actions
-from craft_parts.dirs import ProjectDirs
-from craft_parts.sources import get_source_handler
-from craft_parts.sources.errors import SourceUpdateUnsupported
-from craft_parts.state_manager.state_manager import get_part_properties
-from craft_parts.steps import Step
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from craft_parts.parts import Part
+    from craft_parts.steps import Step
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +42,10 @@ class PartSnapshot:
     def __init__(self, part: Part, *, part_list: list[Part]) -> None:
         self.name = part.name
         # get_part_properties: spec + plugin marshal + build-slices union.
+        from craft_parts.state_manager.state_manager import (  # noqa: PLC0415
+            get_part_properties,
+        )
+
         self.properties = get_part_properties(part, part_list=part_list)
         self.organizes_to_overlay = part.organizes_to_overlay
         self.has_overlay = part.has_overlay
@@ -64,70 +64,9 @@ def build_part_snapshots(part_list: list[Part]) -> list[PartSnapshot]:
     return [PartSnapshot(part, part_list=part_list) for part in part_list]
 
 
-def compute_source_outdated(
-    part_list: list, work_dir: Path, *, ignore_outdated: list[str] | None = None
-) -> dict[str, tuple[list[str], list[str]]]:
-    """Compute per-part source outdatedness (files, dirs) via source handlers.
-
-    Mirrors the check the Python StateManager does in check_if_outdated
-    for the PULL step: a part's source handler is asked if the pulled
-    sources changed relative to the state file; if so, its outdated
-    files/dirs lists are recorded.
-    """
-    out: dict[str, tuple[list[str], list[str]]] = {}
-    for part in part_list:
-        if not part.spec.source:
-            continue
-        state_file = work_dir / "parts" / part.name / "state" / Step.PULL.name.lower()
-        try:
-            handler = get_source_handler(
-                cache_dir=None,
-                part=part,
-                project_dirs=ProjectDirs(work_dir=work_dir),
-                ignore_patterns=ignore_outdated,
-            )
-        except Exception:  # noqa: BLE001  # noqa: S110
-            continue
-        if handler is None:
-            continue
-        try:
-            if handler.check_if_outdated(str(state_file)):
-                files, dirs = handler.get_outdated_files()
-                out[part.name] = (list(files), list(dirs))
-        except SourceUpdateUnsupported:
-            continue
-        except Exception:  # noqa: BLE001  # noqa: S112  # source handlers may raise env-specific errors
-            continue
-    return out
-
-
-def collect_state_files_from(work_dir: Path) -> list[tuple[str, str, str, int]]:
-    """Collect (part_name, step_name, yaml_text, mtime_ns) for on-disk states."""
-    out: list[tuple[str, str, str, int]] = []
-    parts_dir = work_dir / "parts"
-    if not parts_dir.is_dir():
-        return out
-    for part_dir in parts_dir.iterdir():
-        state_dir = part_dir / "state"
-        if not state_dir.is_dir():
-            continue
-        for step in list(Step):
-            path = state_dir / step.name.lower()
-            if path.is_file():
-                out.append(
-                    (
-                        part_dir.name,
-                        step.name,
-                        path.read_text(),
-                        path.stat().st_mtime_ns,
-                    )
-                )
-    return out
-
-
 # Too many parameters mirrors the Rust engine's planning inputs.
 def plan_with_rust(  # noqa: PLR0913
-    part_list: list,
+    part_list: list[Part],
     target_step: Step,
     *,
     rerun: bool,
@@ -137,30 +76,24 @@ def plan_with_rust(  # noqa: PLR0913
     overlay_enabled: bool,
     base_layer_hash: bytes | None,
     work_dir: Path,
-    ignore_outdated: list[str] | None = None,
     session_id: str = "",
 ) -> list:
     """Plan via the Rust engine; returns Python Action objects."""
     base_hash_arg = list(base_layer_hash) if base_layer_hash is not None else None
     part_snapshots = build_part_snapshots(part_list)
-    source_outdated = compute_source_outdated(
-        part_list, work_dir, ignore_outdated=ignore_outdated
-    )
-    source_outdated_flat = [
-        (name, files, dirs) for name, (files, dirs) in source_outdated.items()
-    ]
-
+    # Source outdatedness and state files are collected Rust-side from
+    # work_dir; Python only supplies the work_dir path.
     return plan_actions(
         part_snapshots,
         target_step.name,
         project_vars_part_name,
         project_vars_json,
-        collect_state_files_from(work_dir),
+        [],
         overlay_enabled,
         rerun,
         part_names,
         base_hash_arg,
         str(work_dir),
-        source_outdated_flat,
+        None,
         session_id,
     )
