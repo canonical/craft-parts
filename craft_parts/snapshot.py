@@ -87,7 +87,6 @@ class PartSnapshot:
 
     def __init__(self, part: Part, *, part_list: list[Part]) -> None:
         self.name = part.name
-        # get_part_properties: spec + plugin marshal + build-slices union.
         self.properties = get_part_properties(part, part_list=part_list)
         # The properties cross the private planning boundary as a single
         # JSON string, serialized once here instead of being walked
@@ -162,30 +161,6 @@ def compute_source_outdated(
     return out
 
 
-def collect_state_files_from(work_dir: Path) -> list[tuple[str, str, str, int]]:
-    """Collect (part_name, step_name, yaml_text, mtime_ns) for on-disk states."""
-    out: list[tuple[str, str, str, int]] = []
-    parts_dir = work_dir / "parts"
-    if not parts_dir.is_dir():
-        return out
-    for part_dir in parts_dir.iterdir():
-        state_dir = part_dir / "state"
-        if not state_dir.is_dir():
-            continue
-        for step in list(Step):
-            path = state_dir / step.name.lower()
-            if path.is_file():
-                out.append(
-                    (
-                        part_dir.name,
-                        step.name,
-                        path.read_text(),
-                        path.stat().st_mtime_ns,
-                    )
-                )
-    return out
-
-
 def invalidate_session(session_id: str) -> None:
     """Invalidate the cached planner session for one lifecycle manager."""
     _invalidate_session(session_id)
@@ -193,7 +168,7 @@ def invalidate_session(session_id: str) -> None:
 
 # Too many parameters mirrors the Rust engine's planning inputs.
 def plan_with_rust(  # noqa: PLR0913
-    part_list: list,
+    part_list: list[Part],
     target_step: Step,
     *,
     rerun: bool,
@@ -227,7 +202,9 @@ def plan_with_rust(  # noqa: PLR0913
         target_step.name,
         project_vars_part_name,
         project_vars_json,
-        collect_state_files_from(work_dir),
+        # State files are collected Rust-side from work_dir: an empty list
+        # makes the bridge walk <work_dir>/parts/<part>/state/ itself.
+        [],
         overlay_enabled,
         rerun,
         part_names,
