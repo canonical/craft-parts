@@ -116,10 +116,11 @@ pub fn plan_actions(
     let target = Step::from_name(target_step)
         .ok_or_else(|| PyValueError::new_err(format!("invalid step {target_step:?}")))?;
 
-    // Convert parts (list of snapshot dicts) into SequencerParts.
+    // Convert parts (Python `Part` objects) into SequencerParts via the
+    // Rust snapshot builder: one flatten pass per part, no per-attribute
+    // PyO3 round trips.
     let mut sequencer_parts: Vec<SequencerPart> = Vec::new();
-    for item in parts.iter() {
-        let part = part_snapshot_from_py(&item)?;
+    for part in crate::snapshot_builder::build_snapshots(parts)? {
         sequencer_parts.push(part.to_sequencer_part());
     }
 
@@ -543,75 +544,6 @@ fn scalar_json_from_py(value: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> 
             "unsupported property value type: {value}"
         )))
     }
-}
-
-fn part_snapshot_from_py(item: &Bound<'_, PyAny>) -> PyResult<PartSnapshot> {
-    let get_str_list = |key: &str| -> PyResult<Vec<String>> {
-        match item.getattr(key) {
-            Ok(list) => {
-                let result: Vec<String> = list.extract()?;
-                Ok(result)
-            }
-            Err(_) => Ok(vec![]),
-        }
-    };
-    let name: String = item.getattr("name")?.extract()?;
-    // Properties arrive as one JSON string serialized Python-side; parse it
-    // once here instead of walking Python values attribute-by-attribute.
-    let properties_str: String = item
-        .getattr("properties_json")?
-        .extract()
-        .map_err(|_| PyValueError::new_err("properties_json must be a string"))?;
-    let properties_value: serde_json::Value = serde_json::from_str(&properties_str)
-        .map_err(|err| PyValueError::new_err(format!("invalid properties JSON: {err}")))?;
-    let properties: std::collections::BTreeMap<String, serde_json::Value> = match properties_value {
-        serde_json::Value::Object(map) => map.into_iter().collect(),
-        _ => {
-            return Err(PyValueError::new_err(
-                "part snapshot properties must be a JSON object",
-            ));
-        }
-    };
-    let organizes_to_overlay: bool = item
-        .getattr("organizes_to_overlay")
-        .and_then(|v| v.extract())
-        .unwrap_or(false);
-    let has_overlay: bool = item
-        .getattr("has_overlay")
-        .and_then(|v| v.extract())
-        .unwrap_or(false);
-    let dependencies = get_str_list("dependencies")?;
-    let plugin_pull_properties = get_str_list("plugin_pull_properties")?;
-    let plugin_build_properties = get_str_list("plugin_build_properties")?;
-
-    let overlay_packages = get_str_list("overlay_packages")?;
-    let overlay_recommended_packages = get_str_list("overlay_recommended_packages")?;
-    let overlay_files = get_str_list("overlay_files")?;
-    let overlay_script: Option<String> = item
-        .getattr("overlay_script")
-        .and_then(|v| v.extract())
-        .ok();
-    let override_overlay: Option<String> = item
-        .getattr("override_overlay")
-        .and_then(|v| v.extract())
-        .ok();
-
-    Ok(PartSnapshot {
-        name,
-        properties_json: serde_json::Value::Object(properties.into_iter().collect()),
-        organizes_to_overlay,
-        has_overlay,
-        dependencies,
-        plugin_pull_properties,
-        plugin_build_properties,
-        overlay: OverlayParams {
-            overlay_packages,
-            overlay_recommended_packages,
-            overlay_files,
-            overlay_script,
-            override_overlay,
-        },
-    })
 }
 
 #[cfg(test)]
