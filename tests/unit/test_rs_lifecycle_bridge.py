@@ -37,7 +37,6 @@ from craft_parts._rs.lifecycle import plan_actions
 from craft_parts.actions import Action, ActionProperties
 from craft_parts.features import Features
 from craft_parts.infos import ProjectOptions, ProjectVarInfo
-from craft_parts.parts import get_build_slices
 from craft_parts.snapshot import (
     _validate_property_values,
 )
@@ -59,22 +58,33 @@ _SYNTHETIC_STATE_MTIME_NS = 1_000_000_000_000
 
 
 def _synthetic_snapshot(name, properties, pull_properties=(), build_properties=()):
-    """Build a plain-data part snapshot without constructing a real Part."""
+    """Build a Part-like stand-in without constructing a real Part.
 
-    return SimpleNamespace(
-        name=name,
-        properties=properties,
-        properties_json=json.dumps(properties, allow_nan=False),
-        organizes_to_overlay=False,
-        has_overlay=False,
-        dependencies=[],
-        plugin_pull_properties=list(pull_properties),
-        plugin_build_properties=list(build_properties),
+    Mirrors what the Rust snapshot builder reads: `spec.marshal()` overlaid
+    by `plugin_properties.marshal()`, plus the project-wide build-slices
+    union it inserts unconditionally.
+    """
+    spec = SimpleNamespace(
+        marshal=lambda: dict(properties),
+        build_slices=[],
         overlay_packages=[],
         overlay_recommended_packages=[],
         overlay_files=[],
         overlay_script=None,
         override_overlay=None,
+    )
+    plugin_properties = SimpleNamespace(
+        marshal=dict,
+        get_pull_properties=lambda: list(pull_properties),
+        get_build_properties=lambda: list(build_properties),
+    )
+    return SimpleNamespace(
+        name=name,
+        spec=spec,
+        plugin_properties=plugin_properties,
+        organizes_to_overlay=False,
+        has_overlay=False,
+        dependencies=[],
     )
 
 
@@ -87,7 +97,9 @@ def _pull_state_yaml(part_properties):
         "files": set(),
         "outdated_dirs": [],
         "outdated_files": [],
-        "part_properties": part_properties,
+        # The Rust snapshot builder inserts the project-wide build-slices
+        # union unconditionally; the state must carry it to compare equal.
+        "part_properties": {**part_properties, "build-slices": []},
         "partition": None,
         "partitions_contents": {},
         "project_options": {
@@ -115,39 +127,6 @@ def _mutate(value):
     if isinstance(value, list):
         return [*value, "changed"]
     return {**value, "changed": True}
-
-
-class PartSnapshot:
-    """Plain-data snapshot the Rust bridge consumes."""
-
-    def __init__(self, part, part_list=None, build_slices=None):
-
-        self.name = part.name
-        # Mirrors get_part_properties: spec + plugin marshal, with the
-        # project-wide build-slices union.
-        properties = dict(part.spec.marshal())
-        properties.update(part.plugin_properties.marshal())
-        if build_slices is not None:
-            properties["build-slices"] = build_slices
-        self.properties = properties
-        self.properties_json = json.dumps(properties, allow_nan=False)
-        self.organizes_to_overlay = part.organizes_to_overlay
-        self.has_overlay = part.has_overlay
-        self.dependencies = list(part.dependencies)
-        self.plugin_pull_properties = part.plugin_properties.get_pull_properties()
-        self.plugin_build_properties = part.plugin_properties.get_build_properties()
-        self.overlay_packages = list(part.spec.overlay_packages)
-        self.overlay_recommended_packages = list(part.spec.overlay_recommended_packages)
-        self.overlay_files = list(part.spec.overlay_files)
-        self.overlay_script = part.spec.overlay_script
-        self.override_overlay = part.spec.override_overlay
-
-
-def _snapshot_parts(lifecycle_manager):
-
-    part_list = lifecycle_manager._part_list
-    slices = get_build_slices(part_list=part_list)
-    return [PartSnapshot(p, part_list, slices) for p in part_list]
 
 
 def _state_files(lifecycle_manager):
@@ -181,7 +160,7 @@ def test_rust_plan_matches_python_plan(tmp_path):
 
     py_actions = lf.plan(target_step=Step.BUILD)
     rust_raw = plan_actions(
-        _snapshot_parts(lf),
+        lf._part_list,
         "BUILD",
         None,
         "{}",
@@ -216,7 +195,7 @@ def test_rust_plan_with_state_files(tmp_path):
     assert all(a.action_type == ActionType.SKIP for a in py_actions)
 
     rust_raw = plan_actions(
-        _snapshot_parts(lf),
+        lf._part_list,
         "PULL",
         None,
         "{}",
@@ -255,7 +234,7 @@ def test_rerun_and_part_names_round_trip(tmp_path):
 
     # rerun=True on BUILD for part "a" only.
     rust_raw = plan_actions(
-        _snapshot_parts(lf),
+        lf._part_list,
         "BUILD",
         None,
         "{}",
@@ -290,7 +269,7 @@ def test_update_action_properties_survive_conversion(tmp_path):
     # SKIP action carries default (None) properties — the UPDATE path is
     # exercised via property conversion in Rust unit tests.
     rust_raw = plan_actions(
-        _snapshot_parts(lf),
+        lf._part_list,
         "PULL",
         None,
         "{}",
@@ -320,7 +299,7 @@ def test_project_vars_round_trip(tmp_path):
 
     vars_json = json.dumps(lf.project_info.project_vars.marshal())
     rust_raw = plan_actions(
-        _snapshot_parts(lf),
+        lf._part_list,
         "PULL",
         None,
         vars_json,
@@ -748,35 +727,46 @@ def test_property_values_round_trip_through_state(value: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    ("properties_json", "match"),
+    "marshal_result",
     [
-        pytest.param("not json", "invalid properties JSON", id="malformed"),
-        pytest.param("[1, 2]", "must be a JSON object", id="non-object"),
-        pytest.param("null", "must be a JSON object", id="null"),
+        pytest.param("not json", id="malformed"),
+        pytest.param("[1, 2]", id="non-object"),
+        pytest.param(None, id="null"),
     ],
 )
-def test_malformed_properties_json_raises_value_error(
-    properties_json: str, match: str
+def test_non_dict_properties_marshal_raises_value_error(
+    marshal_result: object,
 ) -> None:
-    """Malformed private-boundary property input raises a descriptive ValueError."""
+    """Non-dict property input at the private boundary raises a descriptive ValueError.
 
-    snapshot = SimpleNamespace(
-        name="p1",
-        properties={"plugin": "nil"},
-        properties_json=properties_json,
-        organizes_to_overlay=False,
-        has_overlay=False,
-        dependencies=[],
-        plugin_pull_properties=[],
-        plugin_build_properties=[],
+    The bridge no longer receives a pre-serialized properties JSON string:
+    it marshals the spec itself, so a non-dict marshal result is the
+    equivalent malformed input.
+    """
+
+    spec = SimpleNamespace(
+        marshal=lambda: marshal_result,
+        build_slices=[],
         overlay_packages=[],
         overlay_recommended_packages=[],
         overlay_files=[],
         overlay_script=None,
         override_overlay=None,
     )
+    snapshot = SimpleNamespace(
+        name="p1",
+        spec=spec,
+        plugin_properties=SimpleNamespace(
+            marshal=dict,
+            get_pull_properties=list,
+            get_build_properties=list,
+        ),
+        organizes_to_overlay=False,
+        has_overlay=False,
+        dependencies=[],
+    )
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match="properties must be a dict"):
         plan_actions(
             [snapshot],
             "PULL",
@@ -833,7 +823,7 @@ def _bridge_plan(
     work_dir = lifecycle.project_info.dirs.work_dir
 
     return plan_actions(
-        _snapshot_parts(lifecycle),
+        lifecycle._part_list,
         target_step.name,
         lifecycle.project_info._project_vars_part_name,
         json.dumps(lifecycle.project_info.project_vars.marshal()),

@@ -22,19 +22,17 @@ planning engine via ``craft_parts._rs.lifecycle.plan_actions``.
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import TYPE_CHECKING
 
 from craft_parts._rs.lifecycle import invalidate_session as _invalidate_session
 from craft_parts._rs.lifecycle import plan_actions
-from craft_parts.state_manager.state_manager import get_part_properties
-from craft_parts.steps import Step
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from craft_parts.parts import Part
+    from craft_parts.steps import Step
 
 logger = logging.getLogger(__name__)
 
@@ -78,37 +76,6 @@ def _validate_property_values(value: object) -> None:
             _validate_property_values(item)
 
 
-class PartSnapshot:
-    """A plain-data projection of a part for the Rust planner."""
-
-    def __init__(self, part: Part, *, part_list: list[Part]) -> None:
-        self.name = part.name
-        self.properties = get_part_properties(part, part_list=part_list)
-        # The properties cross the private planning boundary as a single
-        # JSON string, serialized once here instead of being walked
-        # attribute-by-attribute in Rust for every part on every plan.
-        try:
-            _validate_property_values(self.properties)
-            self.properties_json = json.dumps(self.properties, allow_nan=False)
-        except TypeError as err:
-            raise ValueError(f"unsupported property value type: {err}") from err
-        self.organizes_to_overlay = part.organizes_to_overlay
-        self.has_overlay = part.has_overlay
-        self.dependencies = list(part.dependencies)
-        self.plugin_pull_properties = part.plugin_properties.get_pull_properties()
-        self.plugin_build_properties = part.plugin_properties.get_build_properties()
-        self.overlay_packages = list(part.spec.overlay_packages)
-        self.overlay_recommended_packages = list(part.spec.overlay_recommended_packages)
-        self.overlay_files = list(part.spec.overlay_files)
-        self.overlay_script = part.spec.overlay_script
-        self.override_overlay = part.spec.override_overlay
-
-
-def build_part_snapshots(part_list: list[Part]) -> list[PartSnapshot]:
-    """Build snapshots for all parts (with the build-slices union)."""
-    return [PartSnapshot(part, part_list=part_list) for part in part_list]
-
-
 def invalidate_session(session_id: str) -> None:
     """Invalidate the cached planner session for one lifecycle manager."""
     _invalidate_session(session_id)
@@ -144,7 +111,7 @@ def plan_with_rust(  # noqa: PLR0913
         for part in part_list
     ]
     return plan_actions(
-        part_snapshots,
+        part_list,
         target_step.name,
         project_vars_part_name,
         project_vars_json,
