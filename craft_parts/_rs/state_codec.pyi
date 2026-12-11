@@ -1,0 +1,6 @@
+"""Type stubs for the craft_parts._rs.state_codec PyO3 submodule."""
+
+from typing import Any
+
+def roundtrip_state_yaml(step: str, yaml_text: str) -> str: ...
+def load_state_yaml(step: str, yaml_text: str) -> dict[str, Any]: ...
