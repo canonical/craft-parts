@@ -92,7 +92,7 @@ fn source_check(source_map: SourceOutdatedMap) -> crate::sequencer::SourceCheck 
     part_names = None,
     base_layer_hash = None,
     state_dir = None,
-    source_outdated = None,
+    source_specs = None,
     session_id = ""
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -108,7 +108,9 @@ pub fn plan_actions(
     part_names: Option<Vec<String>>,
     base_layer_hash: Option<Vec<u8>>,
     state_dir: Option<String>,
-    source_outdated: Option<Vec<(String, Vec<String>, Vec<String>)>>,
+    source_specs: Option<
+        Vec<(String, String, Option<String>, Vec<String>)>, // (part, source, source_type, ignore)
+    >,
     session_id: &str,
 ) -> PyResult<Vec<pyo3::Py<pyo3::PyAny>>> {
     let target = Step::from_name(target_step)
@@ -168,13 +170,16 @@ pub fn plan_actions(
         state_specs.push((part_name, step, std::path::PathBuf::new(), mtime, yaml_text));
     }
 
-    // Source outdatedness computed Python-side (per-part (files, dirs)).
-    let source_map: std::collections::BTreeMap<String, (Vec<String>, Vec<String>)> =
-        source_outdated
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(name, files, dirs)| (name, (files, dirs)))
-            .collect();
+    // Source outdatedness: computed here from the source specs (local
+    // sources only).
+    let outdated: Vec<(String, Vec<String>, Vec<String>)> = match (&source_specs, &state_dir) {
+        (Some(specs), Some(dir)) => compute_source_outdated(dir, specs.clone())?,
+        _ => Vec::new(),
+    };
+    let source_map: std::collections::BTreeMap<String, (Vec<String>, Vec<String>)> = outdated
+        .into_iter()
+        .map(|(name, files, dirs)| (name, (files, dirs)))
+        .collect();
 
     let cache_key = if session_id.is_empty() {
         state_dir.clone().unwrap_or_default()
@@ -924,10 +929,48 @@ pub fn collect_state_files(state_dir: &str) -> PyResult<Vec<(String, String, Str
     Ok(out)
 }
 
+/// Per-part source outdatedness result (part → (files, dirs)).
+type SourceOutdatedList = Vec<(String, Vec<String>, Vec<String>)>;
+
+/// Compute per-part source outdatedness for local sources, mirroring the
+/// `LocalSource.check_if_outdated` walk. Receives the raw source specs
+/// (part name, source string, source type, ignore patterns) plus the
+/// work dir, and returns one `(part_name, files, dirs)` triple per part
+/// whose source changed. Sources whose handler doesn't support update
+/// checks are omitted, mirroring `SourceUpdateUnsupported` suppression.
+#[pyfunction]
+#[pyo3(signature = (work_dir, source_specs))]
+pub fn compute_source_outdated(
+    work_dir: &str,
+    source_specs: Vec<(String, String, Option<String>, Vec<String>)>, // (part_name, source, source_type, ignore_patterns)
+) -> PyResult<SourceOutdatedList> {
+    let mut out = Vec::new();
+    for (part_name, source, source_type, ignore_patterns) in source_specs {
+        let spec = crate::source_check::SourceSpec {
+            part_name,
+            source,
+            source_type,
+            ignore_patterns,
+        };
+        if let Some(contents) =
+            crate::source_check::source_outdated_for_part(std::path::Path::new(work_dir), &spec)
+        {
+            out.push((spec.part_name, contents.files, contents.dirs));
+        }
+    }
+    Ok(out)
+}
+
 /// The Python-facing lifecycle bridge submodule
 /// (`craft_parts._rs.lifecycle`).
 #[pymodule(submodule)]
 pub mod lifecycle {
     #[pymodule_export]
-    use super::{collect_state_files, invalidate_session, plan_actions};
+    use super::collect_state_files;
+    #[pymodule_export]
+    use super::compute_source_outdated;
+    #[pymodule_export]
+    use super::invalidate_session;
+    #[pymodule_export]
+    use super::plan_actions;
 }

@@ -35,7 +35,6 @@ from craft_parts import (
     overlays,
     packages,
     plugins,
-    snapshot,
     sources,
 )
 from craft_parts.executor import part_handler
@@ -173,7 +172,7 @@ class LifecycleBackend:
         plugin = plugins.get_plugin(
             part=part, properties=part.plugin_properties, part_info=part_info
         )
-        source_handler = snapshot.get_source_handler(
+        source_handler = sources.get_source_handler(
             cache_dir=part_info.cache_dir,
             part=part,
             project_dirs=part_info.dirs,

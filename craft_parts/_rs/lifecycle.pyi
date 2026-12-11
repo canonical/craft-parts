@@ -13,7 +13,11 @@ def plan_actions(
     part_names: list[str] | None = ...,
     base_layer_hash: list[int] | None = ...,
     state_dir: str | None = ...,
-    source_outdated: list[tuple[str, list[str], list[str]]] | None = ...,
+    source_specs: list[tuple[str, str, str | None, list[str]]] | None = ...,
     session_id: str = ...,
 ) -> list[Any]: ...
 def collect_state_files(state_dir: str) -> list[tuple[str, str, str, int]]: ...
+def compute_source_outdated(
+    work_dir: str,
+    source_specs: list[tuple[str, str, str | None, list[str]]],
+) -> list[tuple[str, list[str], list[str]]]: ...

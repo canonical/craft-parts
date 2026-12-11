@@ -324,10 +324,8 @@ class LifecycleManager:
             overlay_enabled=Features().enable_overlay,
             base_layer_hash=self._base_layer_hash,
             work_dir=self._project_info.dirs.work_dir,
-            cache_dir=self._project_info.cache_dir,
             ignore_outdated=self._ignore_outdated,
             session_id=self._session_id,
-            backend=self._execution_backend,
         )
 
     def reload_state(self) -> None:
