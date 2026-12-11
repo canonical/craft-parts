@@ -12,6 +12,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyList;
 
 use crate::actions::Action;
+use crate::lifecycle_error::PartsError;
+use crate::sequencer::{OverlayParams, Sequencer, SequencerPart};
+use crate::state_manager::PartStateInfo;
+use crate::steps::Step;
 
 thread_local! {
     static SEQUENCER_CACHE: std::cell::RefCell<Option<(String, Sequencer)>> =
@@ -32,10 +36,6 @@ thread_local! {
     static SOURCE_OUTDATED_MAP: std::cell::RefCell<SourceOutdatedMap> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
-use crate::lifecycle_error::PartsError;
-use crate::sequencer::{OverlayParams, Sequencer, SequencerPart};
-use crate::state_manager::PartStateInfo;
-use crate::steps::Step;
 
 /// A single part's planning snapshot from Python.
 #[derive(Clone)]
@@ -134,6 +134,17 @@ pub fn plan_actions(
     };
 
     // State files: (part_name, step_name, yaml_text, mtime_ns) 4-tuples.
+    // Python may pass them explicitly (tests); production callers pass a
+    // state_dir and the files are collected here.
+    let state_files = if state_files.is_empty() {
+        if let Some(dir) = &state_dir {
+            collect_state_files(dir)?
+        } else {
+            state_files
+        }
+    } else {
+        state_files
+    };
     let mut state_specs: Vec<(
         String,
         Step,
@@ -438,12 +449,105 @@ mod tests {
             Some(&serde_json::json!("nil"))
         );
     }
+
+    #[test]
+    fn collect_state_files_empty_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(
+            collect_state_files(dir.path().to_str().expect("utf8"))
+                .expect("collect")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn collect_state_files_missing_dir() {
+        assert!(
+            collect_state_files("/nonexistent-path-for-test")
+                .expect("collect")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn collect_state_files_finds_states() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("parts").join("p1").join("state");
+        std::fs::create_dir_all(&state_dir).expect("mkdir");
+        std::fs::write(state_dir.join("pull"), "part-properties: {}\n").expect("write");
+        std::fs::write(state_dir.join("build"), "part-properties: {}\n").expect("write");
+        // A non-step file must be ignored.
+        std::fs::write(state_dir.join("layer_hash"), "abcd").expect("write");
+
+        let collected = collect_state_files(dir.path().to_str().expect("utf8")).expect("collect");
+        let mut steps: Vec<&str> = collected
+            .iter()
+            .map(|(_, step, _, _)| step.as_str())
+            .collect();
+        steps.sort();
+        assert_eq!(steps, vec!["BUILD", "PULL"]);
+        assert!(
+            collected
+                .iter()
+                .all(|(_, _, yaml, _)| yaml.contains("part-properties"))
+        );
+        assert!(collected.iter().all(|(_, _, _, mtime)| *mtime > 0));
+    }
+}
+
+/// Collect (part_name, step_name, yaml_text, mtime_ns) for every on-disk
+/// state file under `<state_dir>/parts/<part>/state/<step>`. Mirrors
+/// `craft_parts.snapshot.collect_state_files_from`, which this replaces.
+#[pyfunction]
+pub fn collect_state_files(state_dir: &str) -> PyResult<Vec<(String, String, String, i64)>> {
+    let parts_dir = std::path::Path::new(state_dir).join("parts");
+    let mut out: Vec<(String, String, String, i64)> = Vec::new();
+    if !parts_dir.is_dir() {
+        return Ok(out);
+    }
+
+    let entries = std::fs::read_dir(&parts_dir).map_err(|err| {
+        PyValueError::new_err(format!("cannot read {}: {err}", parts_dir.display()))
+    })?;
+    for part_dir in entries {
+        let part_dir = part_dir.map_err(|err| PyValueError::new_err(format!("readdir: {err}")))?;
+        let state_dir = part_dir.path().join("state");
+        if !state_dir.is_dir() {
+            continue;
+        }
+        for step in Step::all() {
+            let path = state_dir.join(step.state_file_name());
+            if !path.is_file() {
+                continue;
+            }
+            let yaml_text = std::fs::read_to_string(&path).map_err(|err| {
+                PyValueError::new_err(format!("cannot read {}: {err}", path.display()))
+            })?;
+            let mtime_ns = path
+                .metadata()
+                .map_err(|err| PyValueError::new_err(format!("stat {}: {err}", path.display())))?
+                .modified()
+                .map_err(|err| PyValueError::new_err(format!("mtime {}: {err}", path.display())))?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as i64)
+                .unwrap_or(0);
+            out.push((
+                part_dir.file_name().to_string_lossy().to_string(),
+                step.name().to_string(),
+                yaml_text,
+                mtime_ns,
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// The Python-facing lifecycle bridge submodule
 /// (`craft_parts._rs.lifecycle`).
 #[pymodule(submodule)]
 pub mod lifecycle {
+    #[pymodule_export]
+    use super::collect_state_files;
     #[pymodule_export]
     use super::plan_actions;
 }
