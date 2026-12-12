@@ -182,6 +182,8 @@ def test_python_get_find_python_interpreter_commands(
 
             if [ -z "$symlink_target" ]; then
                 echo "No suitable Python interpreter found, giving up." >&2
+                echo "Add python3-venv to stage-packages in this part to include a Python interpreter." >&2
+                echo "See: https://documentation.ubuntu.com/craft-parts/latest/common/craft-parts/reference/plugins/python_v2_plugin/#dependencies" >&2
                 exit 1
             fi
 
@@ -274,6 +276,8 @@ def test_python_get_build_commands(new_dir, python_plugin: FooPythonPlugin):
 
             if [ -z "$symlink_target" ]; then
                 echo "No suitable Python interpreter found, giving up." >&2
+                echo "Add python3-venv to stage-packages in this part to include a Python interpreter." >&2
+                echo "See: https://documentation.ubuntu.com/craft-parts/latest/common/craft-parts/reference/plugins/python_v2_plugin/#dependencies" >&2
                 exit 1
             fi
 
