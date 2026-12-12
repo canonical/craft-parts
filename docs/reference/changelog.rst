@@ -47,6 +47,11 @@ New features:
   leads out of the project directory, as these may not exist in a managed
   build environment.
 
+Bug fixes:
+
+- The ``python``, ``poetry``, and ``uv`` plugins now explain how to add a Python
+  interpreter when a build fails because none is available.
+
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 
 

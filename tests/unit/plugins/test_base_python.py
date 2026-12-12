@@ -94,6 +94,8 @@ def get_python_build_commands(
 
             if [ -z "$symlink_target" ]; then
                 echo "No suitable Python interpreter found, giving up." >&2
+                echo "Add python3-venv to stage-packages in this part to include a Python interpreter." >&2
+                echo "See: https://documentation.ubuntu.com/craft-parts/latest/common/craft-parts/reference/plugins/python_v2_plugin/#dependencies" >&2
                 exit 1
             fi
 
