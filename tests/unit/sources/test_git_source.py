@@ -44,7 +44,7 @@ def fake_check_output(mocker):
 
 @pytest.fixture
 def fake_run(mocker):
-    return mocker.patch("craft_parts.sources.base.SourceHandler._run")
+    return mocker.patch("craft_parts.sources.git_source.GitSource._run")
 
 
 @pytest.fixture
@@ -1132,3 +1132,40 @@ class TestGetVersion:
             "craft_parts.sources.git_source.GitSource._run_output", return_value=version
         )
         assert GitSource._get_git_version() == expected
+
+
+class TestTerminalPrompts:
+    """Git must not wait for credentials on the terminal during a pull."""
+
+    @pytest.fixture
+    def process_run(self, mocker: MockerFixture) -> mock.MagicMock:
+        return mocker.patch("craft_parts.utils.os_utils.process_run")
+
+    def test_prompts_are_disabled(
+        self, process_run: mock.MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
+        monkeypatch.setenv("CRAFT_PARTS_TEST_VAR", "kept")
+
+        GitSource._run(["git", "fetch"])
+
+        env = process_run.call_args.kwargs["env"]
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+        assert env["CRAFT_PARTS_TEST_VAR"] == "kept"
+
+    def test_user_setting_is_kept(
+        self, process_run: mock.MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
+
+        GitSource._run(["git", "fetch"])
+
+        assert process_run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"] == "1"
+
+    def test_explicit_env_is_extended(self, process_run: mock.MagicMock) -> None:
+        GitSource._run(["git", "fetch"], env={"PATH": "/usr/bin"})
+
+        assert process_run.call_args.kwargs["env"] == {
+            "PATH": "/usr/bin",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
