@@ -13,23 +13,17 @@ use pyo3::types::PyList;
 
 use crate::actions::Action;
 
-thread_local! {
-    static SEQUENCER_CACHE: std::cell::RefCell<Option<(String, Sequencer)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Source-outdated results for the current plan call: the Sequencer's
-/// source_check closure reads this so cached sessions see fresh data
-/// on every plan() (Python re-checks sources per plan call).
-fn source_outdated_thread_map() -> SourceOutdatedMap {
-    SOURCE_OUTDATED_MAP.with(|m| m.borrow().clone())
-}
-
 /// Per-plan-call source outdatedness (part → (files, dirs)).
 type SourceOutdatedMap = std::collections::BTreeMap<String, (Vec<String>, Vec<String>)>;
+type StateFingerprintMap = std::collections::BTreeMap<(String, Step), (u128, String)>;
+
+struct PlannerSession {
+    sequencer: Sequencer,
+    state_files: StateFingerprintMap,
+}
 
 thread_local! {
-    static SOURCE_OUTDATED_MAP: std::cell::RefCell<SourceOutdatedMap> =
+    static SEQUENCER_CACHE: std::cell::RefCell<std::collections::BTreeMap<String, PlannerSession>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 use crate::lifecycle_error::PartsError;
@@ -80,6 +74,10 @@ impl PartSnapshot {
             },
         }
     }
+}
+
+fn source_check(source_map: SourceOutdatedMap) -> crate::sequencer::SourceCheck {
+    Box::new(move |part_name| source_map.get(part_name).cloned())
 }
 
 /// The snapshot entry point: plan actions for a project snapshot.
@@ -141,6 +139,7 @@ pub fn plan_actions(
         std::time::SystemTime,
         String,
     )> = Vec::new();
+    let mut fingerprints = StateFingerprintMap::new();
     for (part_name, step_name, yaml_text, mtime_ns) in state_files {
         let Some(step) = Step::from_name(&step_name) else {
             return Err(PyValueError::new_err(format!(
@@ -148,6 +147,13 @@ pub fn plan_actions(
             )));
         };
         let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(mtime_ns.max(0) as u64);
+        fingerprints.insert(
+            (part_name.clone(), step),
+            (
+                crate::state_manager::systemtime_nanos(&mtime),
+                yaml_text.clone(),
+            ),
+        );
         state_specs.push((part_name, step, std::path::PathBuf::new(), mtime, yaml_text));
     }
 
@@ -159,37 +165,61 @@ pub fn plan_actions(
             .map(|(name, files, dirs)| (name, (files, dirs)))
             .collect();
 
-    // Sequencer sessions are cached per work_dir: Python's Sequencer
-    // keeps its StateManager in memory across plan() calls, so synthetic
-    // states (plan-time overlays/builds) survive; reloading from disk
-    // on every call would drop them (mirrors sequencer.py reload_state
-    // being an explicit operation, not implicit).
-    SOURCE_OUTDATED_MAP.with(|m| {
-        *m.borrow_mut() = source_map.clone();
-    });
     let cache_key = if session_id.is_empty() {
         state_dir.clone().unwrap_or_default()
     } else {
-        format!("{session_id}:{session_id}")
+        session_id.to_string()
     };
-    let cached: Option<(String, Sequencer)> = SEQUENCER_CACHE.with(|c| c.borrow_mut().take());
-    let mut sequencer = match cached {
-        Some((key, seq)) if key == cache_key => seq,
-        _ => Sequencer::new(
-            sequencer_parts,
-            options,
-            &state_specs,
-            base_layer_hash,
-            overlay_enabled,
-            Box::new(|part_name| source_outdated_thread_map().get(part_name).cloned()),
-        )
-        .map_err(|err| map_parts_error(py, err))?,
+    let cached = SEQUENCER_CACHE.with(|cache| cache.borrow_mut().remove(&cache_key));
+    let mut session = match cached {
+        Some(session) => {
+            let mut session = session;
+            session
+                .sequencer
+                .refresh(sequencer_parts, options, source_check(source_map))
+                .map_err(|err| map_parts_error(py, err))?;
+            for (part_name, step, _path, mtime, yaml_text) in &state_specs {
+                let key = (part_name.clone(), *step);
+                let fingerprint = (
+                    crate::state_manager::systemtime_nanos(mtime),
+                    yaml_text.clone(),
+                );
+                if session.state_files.get(&key) != Some(&fingerprint) {
+                    session
+                        .sequencer
+                        .reload_state_file(part_name, *step, *mtime, yaml_text)
+                        .map_err(|err| map_parts_error(py, err))?;
+                }
+            }
+            let deleted: Vec<(String, Step)> = session
+                .state_files
+                .keys()
+                .filter(|key| !fingerprints.contains_key(*key))
+                .cloned()
+                .collect();
+            for (part_name, step) in deleted {
+                session.sequencer.remove_state_file(&part_name, step);
+            }
+            session
+        }
+        None => PlannerSession {
+            sequencer: Sequencer::new(
+                sequencer_parts,
+                options,
+                &state_specs,
+                base_layer_hash,
+                overlay_enabled,
+                source_check(source_map),
+            )
+            .map_err(|err| map_parts_error(py, err))?,
+            state_files: StateFingerprintMap::new(),
+        },
     };
 
     // Load stored layer hashes for overlay planning (parts/<name>/state/
     // layer_hash under state_dir).
     if let Some(state_dir) = &state_dir {
-        for name in sequencer.part_names() {
+        for name in session.sequencer.part_names() {
             let hash = crate::sequencer::load_layer_hash_file(
                 &name,
                 &std::path::Path::new(state_dir)
@@ -197,16 +227,18 @@ pub fn plan_actions(
                     .join(&name)
                     .join("state"),
             );
-            sequencer.set_layer_hash(&name, hash);
+            session.sequencer.set_layer_hash(&name, hash);
         }
     }
 
-    let actions = sequencer
+    let actions = session
+        .sequencer
         .plan(target, part_names.as_deref(), rerun)
         .map_err(|err| map_parts_error(py, err))?;
 
-    SEQUENCER_CACHE.with(|c| {
-        *c.borrow_mut() = Some((cache_key, sequencer));
+    session.state_files = fingerprints;
+    SEQUENCER_CACHE.with(|cache| {
+        cache.borrow_mut().insert(cache_key, session);
     });
 
     // Convert to Python Action objects.
@@ -215,6 +247,13 @@ pub fn plan_actions(
         py_actions.push(action_to_py(py, action)?);
     }
     Ok(py_actions)
+}
+
+#[pyfunction]
+pub fn invalidate_session(session_id: &str) {
+    SEQUENCER_CACHE.with(|cache| {
+        cache.borrow_mut().remove(session_id);
+    });
 }
 
 fn map_parts_error(py: Python<'_>, err: PartsError) -> PyErr {
@@ -738,5 +777,5 @@ mod tests {
 #[pymodule(submodule)]
 pub mod lifecycle {
     #[pymodule_export]
-    use super::plan_actions;
+    use super::{invalidate_session, plan_actions};
 }

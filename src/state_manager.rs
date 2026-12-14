@@ -281,6 +281,47 @@ impl StateManager {
         Ok(manager)
     }
 
+    pub fn refresh(
+        &mut self,
+        parts: Vec<PartStateInfo>,
+        project_options: crate::project_vars::ProjectOptions,
+        source_check: SourceCheckFn,
+    ) {
+        self.parts = parts.iter().map(|p| (p.name.clone(), p.clone())).collect();
+        self.project_options = project_options;
+        self.source_check = source_check;
+        self.dirty_report_cache.get_mut().clear();
+    }
+
+    pub fn reload_state_file(
+        &mut self,
+        part_name: &str,
+        step: Step,
+        mtime: std::time::SystemTime,
+        yaml_text: &str,
+    ) -> Result<(), PartsError> {
+        if let Some(state) = parse_state(step, yaml_text)? {
+            self.state_db.set(
+                part_name,
+                step,
+                StateWrapper {
+                    state,
+                    serial: systemtime_nanos(&mtime),
+                    step_updated: false,
+                },
+            );
+        } else {
+            self.state_db.remove(part_name, step);
+        }
+        self.dirty_report_cache.get_mut().clear();
+        Ok(())
+    }
+
+    pub fn remove_state_file(&mut self, part_name: &str, step: Step) {
+        self.state_db.remove(part_name, step);
+        self.dirty_report_cache.get_mut().clear();
+    }
+
     pub fn has_step_run(&self, part_name: &str, step: Step) -> bool {
         self.state_db.test(part_name, step)
     }

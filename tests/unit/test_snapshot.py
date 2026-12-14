@@ -145,7 +145,9 @@ def test_same_source_handler_instance_supplies_outdated_files(
     handler.get_outdated_files.return_value = (["file.txt"], ["directory"])
     mocker.patch("craft_parts.snapshot.get_source_handler", return_value=handler)
 
-    outdated = compute_source_outdated(lifecycle._part_list, tmp_path)
+    outdated = compute_source_outdated(
+        lifecycle._part_list, tmp_path, cache_dir=lifecycle.project_info.cache_dir
+    )
 
     assert outdated == {"p1": (["file.txt"], ["directory"])}
     handler.check_if_outdated.assert_called_once_with(

@@ -159,25 +159,7 @@ impl Sequencer {
             layer_hashes.insert(part.name.clone(), load_layer_hash(&part.name, state_files));
         }
 
-        let nodes = planner_nodes(&parts);
-        let mut overlay_viewers = std::collections::HashSet::new();
-        for part in &parts {
-            let viewers: Vec<String> = overlay_viewers.iter().cloned().collect();
-            if crate::planner_helpers::has_overlay_visibility(
-                &crate::planner_helpers::PartNode {
-                    name: part.name.clone(),
-                    dependencies: part.part_state.dependencies.clone(),
-                    organizes_to_overlay: part.organizes_to_overlay,
-                    has_overlay: part.has_overlay,
-                    build_slices: vec![],
-                },
-                &nodes,
-                Some(&viewers),
-            ) || part.has_overlay
-            {
-                overlay_viewers.insert(part.name.clone());
-            }
-        }
+        let overlay_viewers = compute_overlay_viewers(&parts);
 
         Ok(Sequencer {
             parts,
@@ -196,27 +178,38 @@ impl Sequencer {
         self.parts.iter().map(|p| p.name.clone()).collect()
     }
 
-    /// Reload state files from disk into the in-memory state db,
-    /// replacing any previously loaded (disk-sourced) entries while
-    /// keeping synthetic ones (mirrors Sequencer.reload_state semantics
-    /// where the in-memory DB survives across plan calls).
-    pub fn reload_states(
+    /// Refresh caller-owned inputs while preserving plan-generated state.
+    pub fn refresh(
         &mut self,
-        state_files: &[(
-            String,
-            Step,
-            std::path::PathBuf,
-            std::time::SystemTime,
-            String,
-        )],
+        parts: Vec<SequencerPart>,
+        project_options: crate::project_vars::ProjectOptions,
+        source_check: SourceCheck,
     ) -> Result<(), PartsError> {
-        // Replace the state db wholesale with a fresh load (synthetic
-        // states from prior plans are dropped only when the Python side
-        // would also drop them — Python's reload_state constructs a new
-        // StateManager). To preserve plan-only synthetic states across
-        // calls, the bridge instead NEVER calls this between plans.
-        let _ = state_files;
+        let parts = sort_sequencer_parts(parts)?;
+        let part_infos = parts.iter().map(|p| p.part_state.clone()).collect();
+        self.sm.refresh(
+            part_infos,
+            project_options.clone(),
+            Box::new(move |part_name, _| source_check(part_name)),
+        );
+        self.parts = parts;
+        self.project_options = project_options;
+        self.overlay_viewers = compute_overlay_viewers(&self.parts);
         Ok(())
+    }
+
+    pub fn reload_state_file(
+        &mut self,
+        part_name: &str,
+        step: Step,
+        mtime: std::time::SystemTime,
+        yaml_text: &str,
+    ) -> Result<(), PartsError> {
+        self.sm.reload_state_file(part_name, step, mtime, yaml_text)
+    }
+
+    pub fn remove_state_file(&mut self, part_name: &str, step: Step) {
+        self.sm.remove_state_file(part_name, step);
     }
 
     /// Set a part's stored layer hash (loaded from disk).
@@ -702,6 +695,29 @@ impl Sequencer {
             .flatten()
             .unwrap_or_default()
     }
+}
+
+fn compute_overlay_viewers(parts: &[SequencerPart]) -> std::collections::HashSet<String> {
+    let nodes = planner_nodes(parts);
+    let mut overlay_viewers = std::collections::HashSet::new();
+    for part in parts {
+        let viewers: Vec<String> = overlay_viewers.iter().cloned().collect();
+        if crate::planner_helpers::has_overlay_visibility(
+            &crate::planner_helpers::PartNode {
+                name: part.name.clone(),
+                dependencies: part.part_state.dependencies.clone(),
+                organizes_to_overlay: part.organizes_to_overlay,
+                has_overlay: part.has_overlay,
+                build_slices: vec![],
+            },
+            &nodes,
+            Some(&viewers),
+        ) || part.has_overlay
+        {
+            overlay_viewers.insert(part.name.clone());
+        }
+    }
+    overlay_viewers
 }
 
 fn planner_nodes(parts: &[SequencerPart]) -> Vec<crate::planner_helpers::PartNode> {

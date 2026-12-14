@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from craft_parts._rs.lifecycle import invalidate_session as _invalidate_session
 from craft_parts._rs.lifecycle import plan_actions
 from craft_parts.dirs import ProjectDirs
 from craft_parts.sources import get_source_handler
@@ -65,7 +66,11 @@ def build_part_snapshots(part_list: list[Part]) -> list[PartSnapshot]:
 
 
 def compute_source_outdated(
-    part_list: list, work_dir: Path, *, ignore_outdated: list[str] | None = None
+    part_list: list,
+    work_dir: Path,
+    *,
+    cache_dir: Path,
+    ignore_outdated: list[str] | None = None,
 ) -> dict[str, tuple[list[str], list[str]]]:
     """Compute per-part source outdatedness (files, dirs) via source handlers.
 
@@ -79,15 +84,14 @@ def compute_source_outdated(
         if not part.spec.source:
             continue
         state_file = work_dir / "parts" / part.name / "state" / Step.PULL.name.lower()
-        try:
-            handler = get_source_handler(
-                cache_dir=None,
-                part=part,
-                project_dirs=ProjectDirs(work_dir=work_dir),
-                ignore_patterns=ignore_outdated,
-            )
-        except Exception:  # noqa: BLE001  # noqa: S110
+        if not state_file.is_file():
             continue
+        handler = get_source_handler(
+            cache_dir=cache_dir,
+            part=part,
+            project_dirs=ProjectDirs(work_dir=work_dir),
+            ignore_patterns=ignore_outdated,
+        )
         if handler is None:
             continue
         try:
@@ -95,8 +99,6 @@ def compute_source_outdated(
                 files, dirs = handler.get_outdated_files()
                 out[part.name] = (list(files), list(dirs))
         except SourceUpdateUnsupported:
-            continue
-        except Exception:  # noqa: BLE001  # noqa: S112  # source handlers may raise env-specific errors
             continue
     return out
 
@@ -125,6 +127,11 @@ def collect_state_files_from(work_dir: Path) -> list[tuple[str, str, str, int]]:
     return out
 
 
+def invalidate_session(session_id: str) -> None:
+    """Invalidate the cached planner session for one lifecycle manager."""
+    _invalidate_session(session_id)
+
+
 # Too many parameters mirrors the Rust engine's planning inputs.
 def plan_with_rust(  # noqa: PLR0913
     part_list: list,
@@ -137,6 +144,7 @@ def plan_with_rust(  # noqa: PLR0913
     overlay_enabled: bool,
     base_layer_hash: bytes | None,
     work_dir: Path,
+    cache_dir: Path,
     ignore_outdated: list[str] | None = None,
     session_id: str = "",
 ) -> list:
@@ -144,7 +152,7 @@ def plan_with_rust(  # noqa: PLR0913
     base_hash_arg = list(base_layer_hash) if base_layer_hash is not None else None
     part_snapshots = build_part_snapshots(part_list)
     source_outdated = compute_source_outdated(
-        part_list, work_dir, ignore_outdated=ignore_outdated
+        part_list, work_dir, cache_dir=cache_dir, ignore_outdated=ignore_outdated
     )
     source_outdated_flat = [
         (name, files, dirs) for name, (files, dirs) in source_outdated.items()

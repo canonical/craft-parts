@@ -22,12 +22,14 @@ from real Python part objects and assert the returned actions match a
 Python-side `Sequencer.plan()` for the same project.
 """
 
+import gc
 import json
 import os
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from craft_parts import ActionType, LifecycleManager, Step, errors
 from craft_parts._rs.lifecycle import plan_actions
 from craft_parts.actions import Action
@@ -404,7 +406,7 @@ def test_reused_manager_observes_project_option_changes(tmp_path: Path) -> None:
         project_vars=ProjectVarInfo.unmarshal({"version": {"part_name": "p1"}}),
     )
     lifecycle.plan(Step.PULL)
-    lifecycle.project_info.set_project_var("version", "1.0", part_name="p1")
+    lifecycle.project_info.project_vars["version"].part_name = "other"
 
     action = _action(lifecycle.plan(Step.PULL), "p1", Step.PULL)
 
@@ -431,6 +433,18 @@ def test_clean_invalidates_planner_session(tmp_path: Path) -> None:
         context.execute(actions)
 
     lifecycle.clean()
+    action = _action(lifecycle.plan(Step.PULL), "p1", Step.PULL)
+
+    assert action.action_type == ActionType.RUN
+
+
+def test_clean_reload_and_plan_reloads_disk(tmp_path: Path) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    with lifecycle.action_executor() as context:
+        context.execute(lifecycle.plan(Step.PULL))
+
+    lifecycle.clean()
+    lifecycle.reload_state()
     action = _action(lifecycle.plan(Step.PULL), "p1", Step.PULL)
 
     assert action.action_type == ActionType.RUN
@@ -480,6 +494,32 @@ def test_plan_execute_plan_observes_disk_across_sessions(tmp_path: Path) -> None
     action = _action(first.plan(Step.PULL), "p1", Step.PULL)
 
     assert action.action_type == ActionType.SKIP
+
+
+def test_reused_manager_reconciles_changed_executor_state(tmp_path: Path) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    with lifecycle.action_executor() as context:
+        context.execute(lifecycle.plan(Step.PULL))
+    state_path = tmp_path / "parts" / "p1" / "state" / "pull"
+    state_data = yaml.safe_load(state_path.read_text())
+    state_data["part_properties"]["override-pull"] = "echo changed on disk"
+    state_path.write_text(yaml.safe_dump(state_data))
+
+    action = _action(lifecycle.plan(Step.PULL), "p1", Step.PULL)
+
+    assert action.action_type == ActionType.RERUN
+    assert action.reason == "'override-pull' property changed"
+
+
+def test_manager_disposal_releases_planner_session(tmp_path: Path, mocker: Any) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    session_id = lifecycle._session_id
+    invalidate = mocker.patch("craft_parts.snapshot.invalidate_session")
+
+    del lifecycle
+    gc.collect()
+
+    invalidate.assert_any_call(session_id)
 
 
 def test_recursive_dirty_report_produces_complete_action_reason(

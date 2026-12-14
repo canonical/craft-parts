@@ -22,6 +22,7 @@ import re
 import sys
 import uuid
 from collections.abc import Iterable, Sequence
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
@@ -258,6 +259,13 @@ class LifecycleManager:
         """Obtain information about this project."""
         return self._project_info
 
+    def __del__(self) -> None:
+        session_id = getattr(self, "_session_id", None)
+        if session_id:
+            # Destructors must not raise during interpreter shutdown.
+            with suppress(Exception):
+                snapshot.invalidate_session(session_id)
+
     def clean(
         self, step: Step = Step.PULL, *, part_names: list[str] | None = None
     ) -> None:
@@ -271,7 +279,10 @@ class LifecycleManager:
         :param part_names: The list of part names to clean. If not specified,
             all parts will be cleaned and work directories will be removed.
         """
-        self._executor.clean(initial_step=step, part_names=part_names)
+        try:
+            self._executor.clean(initial_step=step, part_names=part_names)
+        finally:
+            snapshot.invalidate_session(self._session_id)
 
     def refresh_packages_list(self) -> None:
         """Update the available packages list.
@@ -308,16 +319,14 @@ class LifecycleManager:
             overlay_enabled=Features().enable_overlay,
             base_layer_hash=self._base_layer_hash,
             work_dir=self._project_info.dirs.work_dir,
+            cache_dir=self._project_info.cache_dir,
             ignore_outdated=self._ignore_outdated,
             session_id=self._session_id,
         )
 
     def reload_state(self) -> None:
-        """Reload the ephemeral state from disk.
-
-        The Rust planner loads state from disk on every call, so there
-        is no in-memory state to reload.
-        """
+        """Reload the ephemeral state from disk on the next plan."""
+        snapshot.invalidate_session(self._session_id)
 
     def action_executor(self) -> executor.ExecutionContext:
         """Return a context manager for action execution."""
