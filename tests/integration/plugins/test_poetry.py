@@ -253,6 +253,10 @@ def test_find_payload_python_bad_version(new_dir, partitions, parts_dict, poetry
         + '[' -z '' ']'
         + echo 'No suitable Python interpreter found, giving up.'
         No suitable Python interpreter found, giving up.
+        + echo 'Add python3-venv to stage-packages in this part to include a Python interpreter.'
+        Add python3-venv to stage-packages in this part to include a Python interpreter.
+        + echo 'See: https://documentation.ubuntu.com/craft-parts/latest/common/craft-parts/reference/plugins/python_v2_plugin/#dependencies'
+        See: https://documentation.ubuntu.com/craft-parts/latest/common/craft-parts/reference/plugins/python_v2_plugin/#dependencies
         + exit 1
         """
     )
