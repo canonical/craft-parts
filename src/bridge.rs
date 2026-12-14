@@ -438,6 +438,177 @@ mod tests {
             Some(&serde_json::json!("nil"))
         );
     }
+
+    fn import_python_errors<'py>(py: Python<'py>) -> Bound<'py, PyModule> {
+        let importlib = py.import("importlib.util").unwrap();
+        let extension_suffix = py
+            .import("importlib.machinery")
+            .unwrap()
+            .getattr("EXTENSION_SUFFIXES")
+            .unwrap()
+            .extract::<Vec<String>>()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let extension_path = format!(
+            "{}/craft_parts/_rs{}",
+            env!("CARGO_MANIFEST_DIR"),
+            extension_suffix
+        );
+        let spec = importlib
+            .call_method1(
+                "spec_from_file_location",
+                ("craft_parts._rs", extension_path),
+            )
+            .unwrap();
+        let module = importlib
+            .call_method1("module_from_spec", (&spec,))
+            .unwrap();
+        let sys = py.import("sys").unwrap();
+        sys.getattr("modules")
+            .unwrap()
+            .set_item("craft_parts._rs", &module)
+            .unwrap();
+        spec.getattr("loader")
+            .unwrap()
+            .call_method1("exec_module", (&module,))
+            .unwrap();
+        let version_info = sys.getattr("version_info").unwrap();
+        let site_packages = format!(
+            "{}/.venv/lib/python{}.{}/site-packages",
+            env!("CARGO_MANIFEST_DIR"),
+            version_info
+                .getattr("major")
+                .unwrap()
+                .extract::<u8>()
+                .unwrap(),
+            version_info
+                .getattr("minor")
+                .unwrap()
+                .extract::<u8>()
+                .unwrap(),
+        );
+        let path = sys.getattr("path").unwrap();
+        path.call_method1("insert", (0, site_packages)).unwrap();
+        path.call_method1("insert", (0, env!("CARGO_MANIFEST_DIR")))
+            .unwrap();
+        py.import("craft_parts.errors").unwrap()
+    }
+
+    fn assert_error_matches(
+        actual: &Bound<'_, pyo3::exceptions::PyBaseException>,
+        expected: &Bound<'_, PyAny>,
+        attributes: &[&str],
+    ) {
+        assert!(actual.is_instance(&expected.get_type()).unwrap());
+        assert_eq!(
+            actual.str().unwrap().to_string_lossy(),
+            expected.str().unwrap().to_string_lossy()
+        );
+        for attribute in attributes {
+            assert_eq!(
+                actual
+                    .getattr(attribute)
+                    .unwrap()
+                    .repr()
+                    .unwrap()
+                    .to_string_lossy(),
+                expected
+                    .getattr(attribute)
+                    .unwrap()
+                    .repr()
+                    .unwrap()
+                    .to_string_lossy(),
+                "mismatched {attribute}"
+            );
+        }
+    }
+
+    #[test]
+    fn mapped_conflict_error_preserves_constructor_attributes() {
+        Python::attach(|py| {
+            use pyo3::types::{PyDict, PyList};
+
+            let errors = import_python_errors(py);
+            let path_class = py.import("pathlib").unwrap().getattr("Path").unwrap();
+            let files = PyList::empty(py);
+            for name in ["file1", "file2"] {
+                files.append(path_class.call1((name,)).unwrap()).unwrap();
+            }
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("part_name", "foo").unwrap();
+            kwargs.set_item("other_part_name", "bar").unwrap();
+            kwargs.set_item("conflicting_files", files).unwrap();
+            kwargs.set_item("partition", "test").unwrap();
+            let expected = errors
+                .getattr("PartFilesConflict")
+                .unwrap()
+                .call((), Some(&kwargs))
+                .unwrap();
+            let error = map_parts_error(PartsError::PartFilesConflict {
+                part_name: "foo".to_string(),
+                other_part_name: "bar".to_string(),
+                conflicting_files: vec!["file1".to_string(), "file2".to_string()],
+                partition: Some("test".to_string()),
+            });
+
+            assert_error_matches(
+                &error.value(py),
+                &expected,
+                &[
+                    "brief",
+                    "details",
+                    "resolution",
+                    "part_name",
+                    "other_part_name",
+                    "conflicting_files",
+                    "partition",
+                ],
+            );
+        });
+    }
+
+    #[test]
+    fn mapped_scriptlet_error_preserves_constructor_attributes() {
+        Python::attach(|py| {
+            use pyo3::types::{PyBytes, PyDict};
+
+            let errors = import_python_errors(py);
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("part_name", "foo").unwrap();
+            kwargs.set_item("scriptlet_name", "override-build").unwrap();
+            kwargs.set_item("exit_code", 42).unwrap();
+            kwargs
+                .set_item("stderr", PyBytes::new(py, b"first\n+ command\nfailure"))
+                .unwrap();
+            let expected = errors
+                .getattr("ScriptletRunError")
+                .unwrap()
+                .call((), Some(&kwargs))
+                .unwrap();
+            let error = map_parts_error(PartsError::ScriptletRun {
+                part_name: "foo".to_string(),
+                scriptlet_name: "override-build".to_string(),
+                exit_code: 42,
+                stderr: "first\n+ command\nfailure".to_string(),
+            });
+
+            assert_error_matches(
+                &error.value(py),
+                &expected,
+                &[
+                    "brief",
+                    "details",
+                    "resolution",
+                    "part_name",
+                    "scriptlet_name",
+                    "exit_code",
+                    "stderr",
+                ],
+            );
+        });
+    }
 }
 
 /// The Python-facing lifecycle bridge submodule

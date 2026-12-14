@@ -28,6 +28,7 @@ These are the phase-1 exit-criteria tests for the state codec:
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -41,6 +42,7 @@ from craft_parts.state_manager.prime_state import PrimeState
 from craft_parts.state_manager.pull_state import PullState
 from craft_parts.state_manager.stage_state import StageState
 from craft_parts.state_manager.states import load_step_state
+from craft_parts.state_manager.step_state import MigrationContents
 from craft_parts.steps import Step
 
 FIXTURES = Path(__file__).parent / "fixtures" / "golden"
@@ -201,3 +203,84 @@ def test_python_unmarshals_rust_reemitted_state(fixture):
     # default fields, so compare the fixture's own keys.
     for key, value in dump_data.items():
         assert _normalized(reloaded.get(key)) == _normalized(value), key
+
+
+_ALIAS_COMMON = {
+    "files": {Path("migrated-file")},
+    "directories": {Path("migrated-directory")},
+    "partitions_contents": {
+        "other": MigrationContents(
+            files={Path("partition-file")}, directories={Path("partition-directory")}
+        )
+    },
+    "part_properties": {"plugin": "nil", "override-build": "echo changed"},
+    "project_options": _project_options(
+        project_vars=ProjectVarInfo.unmarshal(
+            {"version": {"part_name": "p1", "value": "1.0", "updated": True}}
+        )
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("step", "state_class", "state"),
+    [
+        pytest.param(
+            Step.PULL,
+            PullState,
+            PullState(
+                **_ALIAS_COMMON,
+                assets={"source-details": {"commit": "abc"}},
+                outdated_dirs=["source-directory"],
+                outdated_files=["source-file"],
+            ),
+            id="pull",
+        ),
+        pytest.param(
+            Step.OVERLAY,
+            OverlayState,
+            OverlayState(**_ALIAS_COMMON),
+            id="overlay",
+        ),
+        pytest.param(
+            Step.BUILD,
+            BuildState,
+            BuildState(
+                **_ALIAS_COMMON,
+                assets={"machine-manifest": {"arch": "amd64"}},
+                overlay_hash="deadbeef",
+            ),
+            id="build",
+        ),
+        pytest.param(
+            Step.STAGE,
+            StageState,
+            StageState(
+                **_ALIAS_COMMON,
+                backstage_files={Path("backstage-file")},
+                backstage_directories={Path("backstage-directory")},
+                overlay_hash="deadbeef",
+            ),
+            id="stage",
+        ),
+        pytest.param(
+            Step.PRIME,
+            PrimeState,
+            PrimeState(
+                **_ALIAS_COMMON,
+                dependency_paths={"usr/lib/example.so"},
+                primed_stage_packages={"package==1.0"},
+            ),
+            id="prime",
+        ),
+    ],
+)
+def test_hyphenated_aliases_match_underscore_state(
+    step: Step, state_class: Any, state: Any
+) -> None:
+    aliased_yaml = yaml.safe_dump(state.marshal())
+
+    reemitted = state_codec.roundtrip_state_yaml(step.name, aliased_yaml)
+    rebuilt = state_class.unmarshal(yaml.safe_load(reemitted))
+
+    assert _normalized(rebuilt.model_dump()) == _normalized(state.model_dump())

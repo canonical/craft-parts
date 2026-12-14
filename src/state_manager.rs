@@ -718,4 +718,73 @@ mod tests {
             panic!("expected dirty report");
         }
     }
+
+    #[test]
+    fn dirty_report_enumerates_recursive_dependencies() {
+        let info = |name: &str, dependencies: &[&str]| PartStateInfo {
+            name: name.to_string(),
+            properties: [("plugin".to_string(), serde_json::json!("nil"))]
+                .into_iter()
+                .collect(),
+            plugin_properties: BTreeMap::new(),
+            dependencies: dependencies.iter().map(|name| name.to_string()).collect(),
+            organizes_to_overlay: false,
+            has_overlay: false,
+        };
+        let mut sm = StateManager::new(
+            vec![info("p1", &["p2"]), info("p2", &["p3"]), info("p3", &[])],
+            Default::default(),
+            &[],
+            Box::new(|_, _| None),
+            false,
+        )
+        .unwrap();
+        for (part_name, step, serial) in [
+            ("p1", Step::Build, 100),
+            ("p2", Step::Stage, 80),
+            ("p3", Step::Stage, 200),
+        ] {
+            sm.state_db.set(
+                part_name,
+                step,
+                StateWrapper {
+                    state: crate::states::synthetic_for_with_overlay_hash(
+                        step,
+                        vec![(
+                            "plugin".to_string(),
+                            crate::yaml_emitter::Value::Str("nil".to_string()),
+                        )],
+                        &Default::default(),
+                        None,
+                    ),
+                    serial,
+                    step_updated: false,
+                },
+            );
+        }
+
+        let report = sm
+            .check_if_dirty("p1", Step::Build)
+            .expect("transitively changed dependencies should dirty the build");
+
+        assert_eq!(report.reason(), "dependencies changed");
+        match report {
+            Report::Dirty {
+                dirty_properties,
+                dirty_project_options,
+                changed_dependencies,
+            } => {
+                assert!(dirty_properties.is_empty());
+                assert!(dirty_project_options.is_empty());
+                assert_eq!(
+                    changed_dependencies,
+                    vec![
+                        ("p2".to_string(), Step::Stage),
+                        ("p3".to_string(), Step::Stage)
+                    ]
+                );
+            }
+            Report::Outdated { .. } => panic!("expected a dirty report"),
+        }
+    }
 }

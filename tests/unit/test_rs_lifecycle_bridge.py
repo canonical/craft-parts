@@ -23,14 +23,19 @@ Python-side `Sequencer.plan()` for the same project.
 """
 
 import json
+import os
+from pathlib import Path
+from typing import Any
 
 import pytest
-from craft_parts import ActionType, LifecycleManager, Step
+from craft_parts import ActionType, LifecycleManager, Step, errors
 from craft_parts._rs.lifecycle import plan_actions
+from craft_parts.actions import Action
 from craft_parts.features import Features
-from craft_parts.infos import ProjectVarInfo
+from craft_parts.infos import ProjectOptions, ProjectVarInfo
 from craft_parts.parts import get_build_slices
 from craft_parts.state_manager import states
+from craft_parts.state_manager.state_manager import get_part_properties
 
 
 class PartSnapshot:
@@ -253,3 +258,290 @@ def test_project_vars_round_trip(tmp_path):
     assert rust_raw[0].project_vars.marshal() == {
         "version": {"value": None, "updated": False, "part-name": "p1"}
     }
+
+
+def _manager(parts: dict[str, Any], work_dir: Path, **kwargs: Any) -> LifecycleManager:
+    Features.reset()
+    return LifecycleManager(
+        {"parts": parts},
+        application_name="test",
+        cache_dir=work_dir / "cache",
+        work_dir=work_dir,
+        **kwargs,
+    )
+
+
+def _action(actions: list[Action], part_name: str, step: Step) -> Action:
+    return next(
+        action
+        for action in actions
+        if action.part_name == part_name and action.step == step
+    )
+
+
+def _write_build_states(lifecycle: LifecycleManager) -> None:
+    options = ProjectOptions.from_project_info(lifecycle.project_info)
+    for part in lifecycle._part_list:
+        properties = get_part_properties(part, part_list=lifecycle._part_list)
+        states.PullState(part_properties=properties, project_options=options).write(
+            part.part_state_dir / "pull"
+        )
+        states.BuildState(part_properties=properties, project_options=options).write(
+            part.part_state_dir / "build"
+        )
+
+
+def _uv_manager(work_dir: Path, *, extras: set[str]) -> LifecycleManager:
+    source = work_dir / "source"
+    source.mkdir(exist_ok=True)
+    return _manager(
+        {
+            "p1": {
+                "plugin": "uv",
+                "source": str(source),
+                "uv-extras": sorted(extras),
+                "uv-groups": ["dev", "docs"],
+            }
+        },
+        work_dir,
+    )
+
+
+def test_plan_dependency_cycle_preserves_typed_error(
+    tmp_path: Path, mocker: Any
+) -> None:
+    mocker.patch("craft_parts.executor.Executor")
+    lifecycle = _manager(
+        {
+            "a": {"plugin": "nil", "after": ["b"]},
+            "b": {"plugin": "nil", "after": ["a"]},
+        },
+        tmp_path,
+    )
+
+    with pytest.raises(errors.PartDependencyCycle) as raised:
+        lifecycle.plan(Step.PULL)
+
+    error = raised.value
+    assert type(error) is errors.PartDependencyCycle
+    assert error.brief == "A circular dependency chain was detected."
+    assert error.details == "Part processing order: a -> b -> a"
+    assert error.resolution == (
+        "Review the parts definition to remove dependency cycles."
+    )
+    assert str(error) == (
+        "A circular dependency chain was detected.\n"
+        "Part processing order: a -> b -> a\n"
+        "Review the parts definition to remove dependency cycles."
+    )
+
+
+def test_plan_rejects_unknown_part_before_generating_actions(tmp_path: Path) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+
+    with pytest.raises(errors.InvalidPartName) as raised:
+        lifecycle.plan(Step.PULL, part_names=["p1", "missing", "also-missing"])
+
+    error = raised.value
+    assert type(error) is errors.InvalidPartName
+    assert error.part_name == "missing"
+    assert error.brief == "A part named 'missing' is not defined in the parts list."
+    assert error.details is None
+    assert error.resolution == (
+        "Review the parts definition and make sure it's correct."
+    )
+    assert str(error) == (
+        "A part named 'missing' is not defined in the parts list.\n"
+        "Review the parts definition and make sure it's correct."
+    )
+
+
+def test_plan_selection_uses_global_order_and_ignores_duplicates(
+    tmp_path: Path,
+) -> None:
+    lifecycle = _manager(
+        {
+            "c": {"plugin": "nil"},
+            "b": {"plugin": "nil"},
+            "a": {"plugin": "nil", "after": ["c"]},
+        },
+        tmp_path,
+    )
+
+    actions = lifecycle.plan(Step.PULL, part_names=["a", "c", "a", "b", "c"])
+
+    assert [
+        (action.part_name, action.step, action.action_type, action.reason)
+        for action in actions
+    ] == [
+        ("c", Step.PULL, ActionType.RUN, None),
+        ("a", Step.PULL, ActionType.RUN, None),
+        ("b", Step.PULL, ActionType.RUN, None),
+    ]
+
+
+def test_plan_overlay_disabled_preserves_feature_error(tmp_path: Path) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+
+    with pytest.raises(errors.FeatureError) as raised:
+        lifecycle.plan(Step.OVERLAY)
+
+    error = raised.value
+    assert type(error) is errors.FeatureError
+    assert error.message == "Overlay step is not supported."
+    assert error.brief == "Overlay step is not supported."
+    assert error.details is None
+    assert error.resolution == "This operation cannot be executed."
+    assert str(error) == (
+        "Overlay step is not supported.\nThis operation cannot be executed."
+    )
+
+
+def test_reused_manager_observes_project_option_changes(tmp_path: Path) -> None:
+    lifecycle = _manager(
+        {"p1": {"plugin": "nil"}},
+        tmp_path,
+        project_vars=ProjectVarInfo.unmarshal({"version": {"part_name": "p1"}}),
+    )
+    lifecycle.plan(Step.PULL)
+    lifecycle.project_info.set_project_var("version", "1.0", part_name="p1")
+
+    action = _action(lifecycle.plan(Step.PULL), "p1", Step.PULL)
+
+    assert action.action_type == ActionType.RERUN
+    assert action.reason == "'project_vars' option changed"
+
+
+def test_reused_manager_observes_part_snapshot_changes(tmp_path: Path) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    lifecycle.plan(Step.PULL)
+    part = lifecycle._part_list[0]
+    part.spec = part.spec.model_copy(update={"override_pull": "echo changed"})
+
+    action = _action(lifecycle.plan(Step.PULL), "p1", Step.PULL)
+
+    assert action.action_type == ActionType.RERUN
+    assert action.reason == "'override-pull' property changed"
+
+
+def test_clean_invalidates_planner_session(tmp_path: Path) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    actions = lifecycle.plan(Step.PULL)
+    with lifecycle.action_executor() as context:
+        context.execute(actions)
+
+    lifecycle.clean()
+    action = _action(lifecycle.plan(Step.PULL), "p1", Step.PULL)
+
+    assert action.action_type == ActionType.RUN
+
+
+def test_reload_state_replaces_cached_state_with_disk(tmp_path: Path) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    part = lifecycle._part_list[0]
+    state_path = part.part_state_dir / "pull"
+    states.PullState(
+        part_properties=get_part_properties(part, part_list=lifecycle._part_list),
+        project_options=ProjectOptions.from_project_info(lifecycle.project_info),
+    ).write(state_path)
+    assert _action(lifecycle.plan(Step.PULL), "p1", Step.PULL).action_type == (
+        ActionType.SKIP
+    )
+
+    state_path.unlink()
+    lifecycle.reload_state()
+    action = _action(lifecycle.plan(Step.PULL), "p1", Step.PULL)
+
+    assert action.action_type == ActionType.RUN
+
+
+def test_alternating_managers_keep_independent_sessions(tmp_path: Path) -> None:
+    first = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    second = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    first.plan(Step.PULL)
+    second.plan(Step.PULL)
+
+    first_action = _action(first.plan(Step.PULL), "p1", Step.PULL)
+    second_action = _action(second.plan(Step.PULL), "p1", Step.PULL)
+
+    assert first_action.action_type == ActionType.SKIP
+    assert second_action.action_type == ActionType.SKIP
+
+
+def test_plan_execute_plan_observes_disk_across_sessions(tmp_path: Path) -> None:
+    first = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    with first.action_executor() as context:
+        context.execute(first.plan(Step.PULL))
+    second = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    assert _action(second.plan(Step.PULL), "p1", Step.PULL).action_type == (
+        ActionType.SKIP
+    )
+
+    action = _action(first.plan(Step.PULL), "p1", Step.PULL)
+
+    assert action.action_type == ActionType.SKIP
+
+
+def test_recursive_dirty_report_produces_complete_action_reason(
+    tmp_path: Path,
+) -> None:
+    lifecycle = _manager(
+        {
+            "p1": {"plugin": "nil", "after": ["p2"]},
+            "p2": {"plugin": "nil", "after": ["p3"]},
+            "p3": {"plugin": "nil"},
+        },
+        tmp_path,
+    )
+    options = ProjectOptions.from_project_info(lifecycle.project_info)
+    for part_name in ("p3", "p2", "p1"):
+        part = next(p for p in lifecycle._part_list if p.name == part_name)
+        properties = get_part_properties(part, part_list=lifecycle._part_list)
+        for state_class, step_name in (
+            (states.PullState, "pull"),
+            (states.BuildState, "build"),
+            (states.StageState, "stage"),
+        ):
+            state_class(part_properties=properties, project_options=options).write(
+                part.part_state_dir / step_name
+            )
+
+    p3_stage = tmp_path / "parts" / "p3" / "state" / "stage"
+    p1_build = tmp_path / "parts" / "p1" / "state" / "build"
+    new_mtime = (
+        max(p3_stage.stat().st_mtime_ns, p1_build.stat().st_mtime_ns) + 1_000_000
+    )
+    os.utime(p3_stage, ns=(new_mtime, new_mtime))
+
+    actions = lifecycle.plan(Step.BUILD)
+
+    p1_build_action = _action(actions, "p1", Step.BUILD)
+    p2_stage_action = _action(actions, "p2", Step.STAGE)
+    assert p1_build_action.action_type == ActionType.RERUN
+    assert p1_build_action.reason == "dependencies changed"
+    assert p2_stage_action.action_type == ActionType.RERUN
+    assert p2_stage_action.reason == "stage for part 'p3' changed"
+
+
+def test_unchanged_multielement_set_plugin_properties_skip(tmp_path: Path) -> None:
+    original = _uv_manager(tmp_path, extras={"archaea", "bacteria"})
+    _write_build_states(original)
+    reused = _uv_manager(tmp_path, extras={"archaea", "bacteria"})
+
+    actions = reused.plan(Step.BUILD)
+
+    assert [action.action_type for action in actions] == [
+        ActionType.SKIP,
+        ActionType.SKIP,
+    ]
+
+
+def test_changed_multielement_set_plugin_properties_rerun(tmp_path: Path) -> None:
+    original = _uv_manager(tmp_path, extras={"archaea", "bacteria"})
+    _write_build_states(original)
+    changed = _uv_manager(tmp_path, extras={"archaea", "eukarya"})
+
+    action = _action(changed.plan(Step.BUILD), "p1", Step.BUILD)
+
+    assert action.action_type == ActionType.RERUN
+    assert action.reason == "'uv-extras' property changed"
