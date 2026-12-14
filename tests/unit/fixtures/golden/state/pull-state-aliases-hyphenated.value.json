@@ -1,0 +1,57 @@
+{
+  "assets": {
+    "source-details": {
+      "commit": "abc"
+    }
+  },
+  "directories": {
+    "__set__": [
+      "migrated-directory"
+    ]
+  },
+  "files": {
+    "__set__": [
+      "migrated-file"
+    ]
+  },
+  "outdated-dirs": [
+    "source-directory"
+  ],
+  "outdated-files": [
+    "source-file"
+  ],
+  "part-properties": {
+    "override-build": "echo changed",
+    "plugin": "nil"
+  },
+  "partition": null,
+  "partitions-contents": {
+    "other": {
+      "directories": {
+        "__set__": [
+          "partition-directory"
+        ]
+      },
+      "files": {
+        "__set__": [
+          "partition-file"
+        ]
+      }
+    }
+  },
+  "project-options": {
+    "application_name": "test",
+    "arch_triplet": "x86_64-linux-gnu",
+    "project_vars": {
+      "version": {
+        "part-name": "p1",
+        "updated": {
+          "__bool__": true
+        },
+        "value": "1.0"
+      }
+    },
+    "project_vars_part_name": null,
+    "target_arch": "amd64"
+  }
+}

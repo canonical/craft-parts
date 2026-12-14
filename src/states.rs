@@ -939,13 +939,18 @@ pub mod yaml_value {
 
 use yaml_value::YamlValue;
 
+fn state_field<'a>(data: &'a YamlValue, field_name: &str) -> Option<&'a YamlValue> {
+    data.get(field_name)
+        .or_else(|| data.get(&field_name.replace('_', "-")))
+}
+
 fn migration_state_from_data(data: &YamlValue) -> Result<MigrationState, String> {
     let partition = get_string_field(data, "partition");
     let files = get_path_set(data, "files");
     let directories = get_path_set(data, "directories");
 
     let mut partitions_contents: Vec<(String, MigrationContents)> = Vec::new();
-    if let Some(YamlValue::Map(entries)) = data.get("partitions_contents") {
+    if let Some(YamlValue::Map(entries)) = state_field(data, "partitions_contents") {
         for (name, contents) in entries {
             partitions_contents.push((
                 name.clone(),
@@ -967,13 +972,13 @@ fn migration_state_from_data(data: &YamlValue) -> Result<MigrationState, String>
     // preserved as-is; pydantic's extra="ignore" + by-name population
     // accepts either).
     let mut part_properties: Vec<(String, Value)> = Vec::new();
-    if let Some(YamlValue::Map(entries)) = data.get("part_properties") {
+    if let Some(YamlValue::Map(entries)) = state_field(data, "part_properties") {
         for (key, value) in entries {
             part_properties.push((key.clone(), yaml_to_value(value)));
         }
     }
 
-    let project_options = match data.get("project_options") {
+    let project_options = match state_field(data, "project_options") {
         None | Some(YamlValue::Null) => ProjectOptions::default(),
         Some(v) => project_options_from_yaml(v)?,
     };
@@ -1038,7 +1043,7 @@ pub fn yaml_to_json(value: &YamlValue) -> serde_json::Value {
 }
 
 fn get_string_field(data: &YamlValue, key: &str) -> Option<String> {
-    match data.get(key) {
+    match state_field(data, key) {
         None | Some(YamlValue::Null) => None,
         Some(YamlValue::Str(s)) => Some(s.clone()),
         Some(other) => Some(format!("{other:?}")),
@@ -1046,14 +1051,14 @@ fn get_string_field(data: &YamlValue, key: &str) -> Option<String> {
 }
 
 fn get_string_list(data: &YamlValue, key: &str) -> Option<Vec<String>> {
-    match data.get(key) {
+    match state_field(data, key) {
         None | Some(YamlValue::Null) => None,
         Some(v) => v.as_string_collection(),
     }
 }
 
 fn get_path_set(data: &YamlValue, key: &str) -> Vec<String> {
-    match data.get(key) {
+    match state_field(data, key) {
         None | Some(YamlValue::Null) => vec![],
         Some(v) => v.as_string_collection().unwrap_or_default(),
     }
@@ -1064,9 +1069,9 @@ fn get_string_set(data: &YamlValue, key: &str) -> Vec<String> {
 }
 
 fn get_json_map(data: &YamlValue, key: &str) -> serde_json::Map<String, serde_json::Value> {
-    match data.get(key) {
+    match state_field(data, key) {
         Some(YamlValue::Map(_)) | Some(YamlValue::Set(_)) => {
-            match yaml_to_json(data.get(key).expect("checked")) {
+            match yaml_to_json(state_field(data, key).expect("checked")) {
                 serde_json::Value::Object(map) => map,
                 _ => serde_json::Map::new(),
             }

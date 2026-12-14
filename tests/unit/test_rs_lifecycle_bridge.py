@@ -469,6 +469,25 @@ def test_reload_state_replaces_cached_state_with_disk(tmp_path: Path) -> None:
     assert action.action_type == ActionType.RUN
 
 
+def test_hyphenated_state_aliases_preserve_dirty_checks(tmp_path: Path) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    part = lifecycle._part_list[0]
+    state_path = part.part_state_dir / "pull"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state = states.PullState(
+        part_properties=get_part_properties(part, part_list=lifecycle._part_list),
+        project_options=ProjectOptions.from_project_info(lifecycle.project_info),
+        outdated_files=["old-file"],
+        outdated_dirs=["old-directory"],
+    )
+    state_path.write_text(yaml.safe_dump(state.marshal()))
+
+    action = _action(lifecycle.plan(Step.PULL), "p1", Step.PULL)
+
+    assert action.action_type == ActionType.SKIP
+    assert action.reason == "already ran"
+
+
 def test_alternating_managers_keep_independent_sessions(tmp_path: Path) -> None:
     first = _manager({"p1": {"plugin": "nil"}}, tmp_path)
     second = _manager({"p1": {"plugin": "nil"}}, tmp_path)

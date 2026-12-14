@@ -1,0 +1,31 @@
+assets:
+  source-details:
+    commit: abc
+directories: !!set
+  migrated-directory: null
+files: !!set
+  migrated-file: null
+outdated-dirs:
+- source-directory
+outdated-files:
+- source-file
+part-properties:
+  override-build: echo changed
+  plugin: nil
+partition: null
+partitions-contents:
+  other:
+    directories: !!set
+      partition-directory: null
+    files: !!set
+      partition-file: null
+project-options:
+  application_name: test
+  arch_triplet: x86_64-linux-gnu
+  project_vars:
+    version:
+      part-name: p1
+      updated: true
+      value: '1.0'
+  project_vars_part_name: null
+  target_arch: amd64

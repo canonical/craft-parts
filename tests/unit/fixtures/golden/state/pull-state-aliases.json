@@ -1,0 +1,47 @@
+{
+  "assets": {
+    "source-details": {
+      "commit": "abc"
+    }
+  },
+  "directories": [
+    "migrated-directory"
+  ],
+  "files": [
+    "migrated-file"
+  ],
+  "outdated_dirs": [
+    "source-directory"
+  ],
+  "outdated_files": [
+    "source-file"
+  ],
+  "part_properties": {
+    "override-build": "echo changed",
+    "plugin": "nil"
+  },
+  "partition": null,
+  "partitions_contents": {
+    "other": {
+      "directories": [
+        "partition-directory"
+      ],
+      "files": [
+        "partition-file"
+      ]
+    }
+  },
+  "project_options": {
+    "application_name": "test",
+    "arch_triplet": "x86_64-linux-gnu",
+    "project_vars": {
+      "version": {
+        "part_name": "p1",
+        "updated": true,
+        "value": "1.0"
+      }
+    },
+    "project_vars_part_name": null,
+    "target_arch": "amd64"
+  }
+}

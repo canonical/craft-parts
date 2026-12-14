@@ -35,6 +35,7 @@ import yaml
 from craft_parts._rs import state_codec
 from craft_parts.dirs import ProjectDirs
 from craft_parts.infos import ProjectOptions, ProjectVarInfo
+from craft_parts.packages.chisel import SlicesState
 from craft_parts.parts import Part
 from craft_parts.state_manager.build_state import BuildState
 from craft_parts.state_manager.overlay_state import OverlayState
@@ -42,7 +43,7 @@ from craft_parts.state_manager.prime_state import PrimeState
 from craft_parts.state_manager.pull_state import PullState
 from craft_parts.state_manager.stage_state import StageState
 from craft_parts.state_manager.states import load_step_state
-from craft_parts.state_manager.step_state import MigrationContents
+from craft_parts.state_manager.step_state import MigrationContents, MigrationState
 from craft_parts.steps import Step
 
 FIXTURES = Path(__file__).parent / "fixtures" / "golden"
@@ -186,23 +187,124 @@ def test_rust_writer_matches_python_bytes_for_live_state(tmp_path):
     ),
 )
 def test_python_unmarshals_rust_reemitted_state(fixture):
-    """For every golden fixture: Rust re-emits the YAML, Python's state
-    class unmarshals it back to the same model dump."""
+    """Every state representation unmarshals into the same Python model."""
     step_name = (
         "PULL" if fixture.startswith("migration-") else fixture.split("-")[0].upper()
     )
     python_yaml = (FIXTURES / "state" / f"{fixture}.yaml").read_bytes().decode()
+    original_data = yaml.safe_load(python_yaml)
     dump_data = json.loads((FIXTURES / "state" / f"{fixture}.json").read_bytes())
-
     rust_bytes = state_codec.roundtrip_state_yaml(step_name, python_yaml)
     reloaded = yaml.safe_load(rust_bytes)
+    state_class = {
+        "pull": PullState,
+        "overlay": OverlayState,
+        "build": BuildState,
+        "stage": StageState,
+        "prime": PrimeState,
+        "migration": MigrationState,
+    }[fixture.split("-")[0]]
 
-    # The Rust-emitted YAML preserves every field of the original dump
-    # (this catches writer fidelity gaps beyond byte comparison). A bare
-    # MigrationState loaded through a concrete step also gains the step's
-    # default fields, so compare the fixture's own keys.
-    for key, value in dump_data.items():
-        assert _normalized(reloaded.get(key)) == _normalized(value), key
+    original = state_class.unmarshal(original_data)
+    from_json = state_class.unmarshal(dump_data)
+    rebuilt = state_class.unmarshal(reloaded)
+
+    expected = _normalized(original.model_dump())
+    assert _normalized(from_json.model_dump()) == expected
+    assert _normalized(rebuilt.model_dump()) == expected
+
+
+@pytest.mark.parametrize(
+    ("fixture", "model_class", "suffix"),
+    [
+        pytest.param(
+            "migration-contents", MigrationContents, "json", id="migration-contents"
+        ),
+        *[
+            pytest.param(fixture, ProjectOptions, suffix, id=f"{fixture}-{suffix}")
+            for fixture in ("project-options-empty", "project-options-with-vars")
+            for suffix in ("json", "yaml")
+        ],
+        *[
+            pytest.param(
+                "project-var-info", ProjectVarInfo, suffix, id=f"vars-{suffix}"
+            )
+            for suffix in ("json", "yaml")
+        ],
+    ],
+)
+def test_python_models_validate_remaining_fixtures(
+    fixture: str, model_class: Any, suffix: str
+) -> None:
+    path = FIXTURES / "state" / f"{fixture}.{suffix}"
+    data = (
+        json.loads(path.read_text())
+        if suffix == "json"
+        else yaml.safe_load(path.read_text())
+    )
+
+    if hasattr(model_class, "unmarshal"):
+        model = model_class.unmarshal(data)
+    else:
+        model = model_class.model_validate(data)
+
+    dumped = model.marshal() if hasattr(model, "marshal") else model.model_dump()
+    assert _normalized(dumped) == _normalized(data)
+
+
+@pytest.mark.parametrize("suffix", ["json", "yaml"])
+def test_project_var_part_name_projection_fixture(suffix: str) -> None:
+    info = ProjectVarInfo.unmarshal(
+        json.loads((FIXTURES / "state" / "project-var-info.json").read_text())
+    )
+    path = FIXTURES / "state" / f"project-var-info-part-names.{suffix}"
+    expected = (
+        json.loads(path.read_text())
+        if suffix == "json"
+        else yaml.safe_load(path.read_text())
+    )
+
+    assert info.marshal("part_name") == expected
+
+
+@pytest.mark.parametrize("fixture", ["build_slices_state", "build_slices_state_empty"])
+def test_slices_state_python_model_fixtures(fixture: str) -> None:
+    yaml_path = FIXTURES / "slices" / f"{fixture}.yaml"
+    json_path = FIXTURES / "slices" / f"{fixture}.json"
+    expected = (
+        json.loads(json_path.read_text()) if json_path.exists() else {"slices": []}
+    )
+
+    from_yaml = SlicesState.unmarshal(yaml.safe_load(yaml_path.read_text()))
+
+    assert _normalized(from_yaml.model_dump()) == _normalized(expected)
+    if json_path.exists():
+        from_json = SlicesState.unmarshal(json.loads(json_path.read_text()))
+        assert _normalized(from_json.model_dump()) == _normalized(expected)
+
+
+@pytest.mark.parametrize(
+    ("step", "state_class", "fixture"),
+    [
+        pytest.param(Step.PULL, PullState, "pull-state-aliases", id="pull"),
+        pytest.param(Step.OVERLAY, OverlayState, "overlay-state-aliases", id="overlay"),
+        pytest.param(Step.BUILD, BuildState, "build-state-aliases", id="build"),
+        pytest.param(Step.STAGE, StageState, "stage-state-aliases", id="stage"),
+        pytest.param(Step.PRIME, PrimeState, "prime-state-aliases", id="prime"),
+    ],
+)
+def test_alias_fixture_pairs_are_semantically_equivalent(
+    step: Step, state_class: Any, fixture: str
+) -> None:
+    underscore_yaml = (FIXTURES / "state" / f"{fixture}.yaml").read_text()
+    hyphenated_yaml = (FIXTURES / "state" / f"{fixture}-hyphenated.yaml").read_text()
+
+    underscore_rust = state_codec.roundtrip_state_yaml(step.name, underscore_yaml)
+    hyphenated_rust = state_codec.roundtrip_state_yaml(step.name, hyphenated_yaml)
+    underscore = state_class.unmarshal(yaml.safe_load(underscore_rust))
+    hyphenated = state_class.unmarshal(yaml.safe_load(hyphenated_rust))
+
+    assert _normalized(underscore.model_dump()) == _normalized(hyphenated.model_dump())
 
 
 _ALIAS_COMMON = {

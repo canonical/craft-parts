@@ -134,6 +134,16 @@ def _dump_state_with_repr(state: Any, name: str) -> None:
     )
 
 
+def _dump_aliased_state_with_repr(state: Any, name: str) -> None:
+    """Capture a state using its hyphenated marshal aliases."""
+    dump = state.marshal()
+    _write(f"{name}-hyphenated", dump, yaml_bytes=yaml.safe_dump(dump).encode("utf-8"))
+    out = GOLDEN_DIR / "state"
+    (out / f"{name}-hyphenated.value.json").write_text(
+        json.dumps(_value_repr(dump), indent=2, sort_keys=True) + "\n"
+    )
+
+
 def state_fixtures() -> None:
     """Capture all lifecycle state classes in representative shapes."""
     empty_opts = _project_options()
@@ -307,6 +317,66 @@ def state_fixtures() -> None:
     )
 
 
+def alias_state_fixtures() -> None:
+    """Capture equivalent underscore and hyphenated state representations."""
+    common = {
+        "files": {"migrated-file"},
+        "directories": {"migrated-directory"},
+        "partitions_contents": {
+            "other": {
+                "files": {"partition-file"},
+                "directories": {"partition-directory"},
+            }
+        },
+        "part_properties": {"plugin": "nil", "override-build": "echo changed"},
+        "project_options": _project_options(
+            project_vars={
+                "version": {"part_name": "p1", "value": "1.0", "updated": True}
+            }
+        ),
+    }
+    cases = [
+        (
+            PullState(
+                **common,
+                assets={"source-details": {"commit": "abc"}},
+                outdated_dirs=["source-directory"],
+                outdated_files=["source-file"],
+            ),
+            "pull-state-aliases",
+        ),
+        (OverlayState(**common), "overlay-state-aliases"),
+        (
+            BuildState(
+                **common,
+                assets={"machine-manifest": {"arch": "amd64"}},
+                overlay_hash="deadbeef",
+            ),
+            "build-state-aliases",
+        ),
+        (
+            StageState(
+                **common,
+                backstage_files={"backstage-file"},
+                backstage_directories={"backstage-directory"},
+                overlay_hash="deadbeef",
+            ),
+            "stage-state-aliases",
+        ),
+        (
+            PrimeState(
+                **common,
+                dependency_paths={"usr/lib/example.so"},
+                primed_stage_packages={"package==1.0"},
+            ),
+            "prime-state-aliases",
+        ),
+    ]
+    for state, name in cases:
+        _dump_state_with_repr(state, name)
+        _dump_aliased_state_with_repr(state, name)
+
+
 def slices_state_fixtures() -> None:
     """Capture SlicesState, the build_slices_state.yaml model."""
     state = SlicesState(slices={"bash_bins", "base-files_base"})
@@ -477,6 +547,7 @@ def main() -> None:
     scalar_emitter_fixtures()
     project_options_fixtures()
     state_fixtures()
+    alias_state_fixtures()
     slices_state_fixtures()
     part_spec_fixtures()
     print(f"golden fixtures written to {GOLDEN_DIR}")

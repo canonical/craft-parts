@@ -1,0 +1,42 @@
+{
+  "dependency-paths": [
+    "usr/lib/example.so"
+  ],
+  "directories": [
+    "migrated-directory"
+  ],
+  "files": [
+    "migrated-file"
+  ],
+  "part-properties": {
+    "override-build": "echo changed",
+    "plugin": "nil"
+  },
+  "partition": null,
+  "partitions-contents": {
+    "other": {
+      "directories": [
+        "partition-directory"
+      ],
+      "files": [
+        "partition-file"
+      ]
+    }
+  },
+  "primed-stage-packages": [
+    "package==1.0"
+  ],
+  "project-options": {
+    "application_name": "test",
+    "arch_triplet": "x86_64-linux-gnu",
+    "project_vars": {
+      "version": {
+        "part-name": "p1",
+        "updated": true,
+        "value": "1.0"
+      }
+    },
+    "project_vars_part_name": null,
+    "target_arch": "amd64"
+  }
+}
