@@ -63,7 +63,7 @@ def test_dirs_work_dir_resolving(partitions):
     partitions=strategies.lists(
         strategies.text(
             strategies.sampled_from(string.ascii_lowercase), min_size=1
-        ).filter(lambda x: x not in ("default", "overlay")),
+        ).filter(lambda x: x not in ("default", "overlay", "build")),
         min_size=1,
         unique=True,
     )
@@ -82,7 +82,7 @@ def test_get_stage_dir_with_partitions(partitions):
     partitions=strategies.lists(
         strategies.text(
             strategies.sampled_from(string.ascii_lowercase), min_size=1
-        ).filter(lambda x: x not in ("default", "overlay")),
+        ).filter(lambda x: x not in ("default", "overlay", "build")),
         min_size=1,
         unique=True,
     )

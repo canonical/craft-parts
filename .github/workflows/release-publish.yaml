@@ -30,7 +30,7 @@ jobs:
   # on release tags; only the tag path is published below.
   pypi-artifacts:
     needs: ["check-version"]
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    if: ${{ always() && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'push' && needs.check-version.result == 'success')) }}
     permissions:
       contents: read
     uses: ./.github/workflows/wheels.yaml

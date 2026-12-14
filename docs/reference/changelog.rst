@@ -27,6 +27,9 @@ Changelog
 
 New features:
 
+- Lifecycle planning and execution are now coordinated by a Rust engine. Existing
+  Python plugin and source-handler APIs are preserved through the execution backend.
+
 - Partitions are now always handled internally. Projects that don't define
   partitions use a single ``default`` partition, so projects with and without
   partitions share the same code path. The ``enable_partitions`` feature flag

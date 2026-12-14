@@ -4,10 +4,10 @@ Implementation notes
 Class layout
 ------------
 
-The implementation reflects the two main lifecycle processing operations. All
-planning is done by the :class:`Sequencer <craft_parts.sequencer.Sequencer>` class
-based on the parts definition and existing state loaded from disk. Execution of planned
-actions is handled by the :class:`Executor <craft_parts.executor.executor.Executor>`
-class.
+Lifecycle planning and execution are coordinated by a Rust engine. The public
+:class:`LifecycleManager <craft_parts.lifecycle_manager.LifecycleManager>` and
+:class:`Executor <craft_parts.executor.executor.Executor>` APIs delegate lifecycle
+decisions to this engine, while plugins and source handlers remain Python services
+provided through the execution backend.
 
 .. image:: /common/craft-parts/images/class_diagram.png
