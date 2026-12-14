@@ -13,7 +13,7 @@ filetime = "0.2.30"
 libc = "0.2.191"
 # Feature set for the lifecycle port's needs (file ops, mount/chroot, process,
 # user id lookups); nix's default features are empty.
-nix = { version = "0.32.0", features = ["fs", "mount", "process", "user", "signal"] }
+nix = { version = "0.32.0", features = ["fs", "mount", "process", "signal", "user"] }
 pyo3 = { workspace = true }
 regex = "1.13.2"
 serde = "1.0.229"

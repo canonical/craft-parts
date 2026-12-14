@@ -232,10 +232,11 @@ pub fn plan_actions(
         cache.borrow_mut().insert(cache_key, session);
     });
 
-    // Convert to Python Action objects.
+    // Convert to Python Action objects with one shared class context.
+    let ctx = ActionContext::new(py)?;
     let mut py_actions = Vec::new();
     for action in actions {
-        py_actions.push(action_to_py(py, action)?);
+        py_actions.push(action_to_py(py, action, &ctx)?);
     }
     Ok(py_actions)
 }
@@ -359,18 +360,48 @@ fn python_paths<'py>(py: Python<'py>, paths: Vec<String>) -> PyResult<Bound<'py,
     Ok(result)
 }
 
-fn action_to_py(py: Python<'_>, action: Action) -> PyResult<pyo3::Py<pyo3::PyAny>> {
-    let actions = py.import("craft_parts.actions")?;
-    let action_cls = actions.getattr("Action")?;
-    let action_type_cls = actions.getattr("ActionType")?;
-    let step_cls = py.import("craft_parts.steps")?.getattr("Step")?;
+/// Per-plan Python class lookups for converting returned actions.
+///
+/// Importing the classes once per `plan_actions()` call avoids re-importing
+/// `craft_parts.actions`, `craft_parts.steps`, and `craft_parts.infos` for
+/// every returned action, without extending the lookups' lifetime beyond
+/// the call (which would need GIL-scoped global storage).
+struct ActionContext<'py> {
+    action_cls: Bound<'py, PyAny>,
+    action_type_cls: Bound<'py, PyAny>,
+    step_cls: Bound<'py, PyAny>,
+    props_cls: Bound<'py, PyAny>,
+    project_var_cls: Bound<'py, PyAny>,
+}
+
+impl ActionContext<'_> {
+    fn new(py: Python<'_>) -> PyResult<ActionContext<'_>> {
+        let actions = py.import("craft_parts.actions")?;
+        let steps = py.import("craft_parts.steps")?;
+        let infos = py.import("craft_parts.infos")?;
+        Ok(ActionContext {
+            action_cls: actions.getattr("Action")?,
+            action_type_cls: actions.getattr("ActionType")?,
+            step_cls: steps.getattr("Step")?,
+            props_cls: actions.getattr("ActionProperties")?,
+            project_var_cls: infos.getattr("ProjectVarInfo")?,
+        })
+    }
+}
+
+fn action_to_py(
+    py: Python<'_>,
+    action: Action,
+    ctx: &ActionContext<'_>,
+) -> PyResult<pyo3::Py<pyo3::PyAny>> {
     // Step is an IntEnum: construct from its integer value.
-    let py_step = step_cls.call((action.step as i32,), None)?;
+    let py_step = ctx.step_cls.call((action.step as i32,), None)?;
     // ActionType is an IntEnum: construct from its integer value.
-    let py_action_type = action_type_cls.call((action.action_type as i32,), None)?;
-    let project_vars = project_vars_to_py(py, &action.project_vars)?;
+    let py_action_type = ctx
+        .action_type_cls
+        .call((action.action_type as i32,), None)?;
+    let project_vars = project_vars_to_py(py, &ctx.project_var_cls, &action.project_vars)?;
     let properties = {
-        let props_cls = actions.getattr("ActionProperties")?;
         let props_kwargs = pyo3::types::PyDict::new(py);
         if let Some(changed_files) = action.properties.changed_files {
             props_kwargs.set_item("changed_files", changed_files)?;
@@ -382,28 +413,25 @@ fn action_to_py(py: Python<'_>, action: Action) -> PyResult<pyo3::Py<pyo3::PyAny
         } else {
             props_kwargs.set_item("changed_dirs", py.None())?;
         }
-        props_cls.call((), Some(&props_kwargs))?
+        ctx.props_cls.call((), Some(&props_kwargs))?
     };
-    let py_action = action_cls.call((action.part_name, py_step, py_action_type), None)?;
-    // Set reason/project_vars/properties via dataclass replace.
+    // Construct the frozen dataclass directly with all field values, the
+    // equivalent of the previous build-then-`dataclasses.replace` dance.
     let kwargs = pyo3::types::PyDict::new(py);
     kwargs.set_item("reason", action.reason.clone())?;
     kwargs.set_item("project_vars", &project_vars)?;
     kwargs.set_item("properties", properties)?;
-    let dataclasses = py.import("dataclasses")?;
-    let rebuilt = dataclasses
-        .getattr("replace")?
-        .call((py_action,), Some(&kwargs))?;
-    let _ = rebuilt;
-    Ok(rebuilt.into())
+    let py_action = ctx
+        .action_cls
+        .call((action.part_name, py_step, py_action_type), Some(&kwargs))?;
+    Ok(py_action.into())
 }
 
 fn project_vars_to_py(
     py: Python<'_>,
+    cls: &Bound<'_, PyAny>,
     info: &crate::project_vars::ProjectVarInfo,
 ) -> PyResult<pyo3::Py<pyo3::PyAny>> {
-    let infos = py.import("craft_parts.infos")?;
-    let cls = infos.getattr("ProjectVarInfo")?;
     let marshaled = info.marshal().to_string();
     let unmarshal = cls.getattr("unmarshal")?;
     let data: serde_json::Value = serde_json::from_str(&marshaled)
@@ -512,8 +540,22 @@ fn part_snapshot_from_py(item: &Bound<'_, PyAny>) -> PyResult<PartSnapshot> {
         }
     };
     let name: String = item.getattr("name")?.extract()?;
-    let properties: std::collections::BTreeMap<String, serde_json::Value> =
-        json_value_from_py(&item.getattr("properties")?)?;
+    // Properties arrive as one JSON string serialized Python-side; parse it
+    // once here instead of walking Python values attribute-by-attribute.
+    let properties_str: String = item
+        .getattr("properties_json")?
+        .extract()
+        .map_err(|_| PyValueError::new_err("properties_json must be a string"))?;
+    let properties_value: serde_json::Value = serde_json::from_str(&properties_str)
+        .map_err(|err| PyValueError::new_err(format!("invalid properties JSON: {err}")))?;
+    let properties: std::collections::BTreeMap<String, serde_json::Value> = match properties_value {
+        serde_json::Value::Object(map) => map.into_iter().collect(),
+        _ => {
+            return Err(PyValueError::new_err(
+                "part snapshot properties must be a JSON object",
+            ));
+        }
+    };
     let organizes_to_overlay: bool = item
         .getattr("organizes_to_overlay")
         .and_then(|v| v.extract())

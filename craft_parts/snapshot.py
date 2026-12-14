@@ -22,6 +22,7 @@ planning engine via ``craft_parts._rs.lifecycle.plan_actions``.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import TYPE_CHECKING
 
@@ -41,6 +42,45 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Ints outside the signed 64-bit range can't round-trip the planning
+# boundary: serde_json maps them to u64/f64 lossily and the state parser
+# reads them back as lossy floats, so a matching property would never
+# compare equal again. The old per-value extractor rejected them outright.
+_I64_MIN = -(2**63)
+_I64_MAX = 2**63 - 1
+
+
+def _validate_property_values(value: object) -> None:
+    """Reject property values the JSON boundary would silently corrupt.
+
+    ``json.dumps`` itself accepts every int, but the old PyO3 extractor
+    raised ValueError for integers outside the signed 64-bit range; keep
+    that rejection instead of letting such a property plan and then
+    permanently dirty-check as changed. Non-JSON types are left for
+    ``json.dumps`` to reject with its TypeError (mapped to ValueError by
+    the caller). Deliberately accepted widenings versus the old extractor:
+    finite floats round-trip (non-finite floats are rejected by
+    ``allow_nan=False``), tuples serialize as arrays, and non-string
+    mapping keys are coerced to strings — none of which are producible by
+    the built-in marshaling, and each compares coherently across the state
+    boundary.
+    """
+    if isinstance(value, (bool, str, float)) or value is None:
+        return
+    if isinstance(value, int):
+        if not _I64_MIN <= value <= _I64_MAX:
+            raise ValueError(
+                f"unsupported property value type: integer {value} is outside "
+                f"the range [{_I64_MIN}, {_I64_MAX}]"
+            )
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _validate_property_values(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_property_values(item)
+
 
 class PartSnapshot:
     """A plain-data projection of a part for the Rust planner."""
@@ -49,6 +89,14 @@ class PartSnapshot:
         self.name = part.name
         # get_part_properties: spec + plugin marshal + build-slices union.
         self.properties = get_part_properties(part, part_list=part_list)
+        # The properties cross the private planning boundary as a single
+        # JSON string, serialized once here instead of being walked
+        # attribute-by-attribute in Rust for every part on every plan.
+        try:
+            _validate_property_values(self.properties)
+            self.properties_json = json.dumps(self.properties, allow_nan=False)
+        except TypeError as err:
+            raise ValueError(f"unsupported property value type: {err}") from err
         self.organizes_to_overlay = part.organizes_to_overlay
         self.has_overlay = part.has_overlay
         self.dependencies = list(part.dependencies)

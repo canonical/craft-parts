@@ -122,7 +122,9 @@ requires = ["maturin~=1.12.1"]
 build-backend = "maturin"
 
 [tool.codespell]
-ignore-words-list = "buildd,crate,keyserver,comandos,ro,dedent,dedented"
+# "caf" is in the upstream dictionary (caf->calf) and word-splits "café"
+# at the non-ASCII character, corrupting the YAML-emitter golden fixtures.
+ignore-words-list = "buildd,crate,keyserver,comandos,ro,dedent,dedented,caf"
 skip = ".tox,.git,build,.*_cache,__pycache__,*.tar,*.snap,*.png,./node_modules,./docs/_build,.direnv,.venv,venv,.vscode"
 quiet-level = 3
 check-filenames = true

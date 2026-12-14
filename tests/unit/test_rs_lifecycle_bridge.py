@@ -25,19 +25,97 @@ Python-side `Sequencer.plan()` for the same project.
 import gc
 import json
 import os
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import yaml
 from craft_parts import ActionType, LifecycleManager, Step, errors
 from craft_parts._rs.lifecycle import plan_actions
-from craft_parts.actions import Action
+from craft_parts.actions import Action, ActionProperties
 from craft_parts.features import Features
 from craft_parts.infos import ProjectOptions, ProjectVarInfo
 from craft_parts.parts import get_build_slices
+from craft_parts.snapshot import (
+    _validate_property_values,
+    compute_source_outdated,
+)
+from craft_parts.sources import sources as source_registry
 from craft_parts.state_manager import states
 from craft_parts.state_manager.state_manager import get_part_properties
+
+
+def setup_function() -> None:
+    # Custom source registrations leak between test modules (e.g. the broad
+    # "fake" pattern in tests/unit/sources/test_sources.py), which would
+    # hijack source-type inference for these parity fixtures.
+    source_registry._SOURCES.clear()
+
+
+# A fixed state-file mtime (nanoseconds) for synthetic state inputs, so tests
+# don't depend on wall-clock timing.
+_SYNTHETIC_STATE_MTIME_NS = 1_000_000_000_000
+
+
+def _synthetic_snapshot(name, properties, pull_properties=(), build_properties=()):
+    """Build a plain-data part snapshot without constructing a real Part."""
+
+    return SimpleNamespace(
+        name=name,
+        properties=properties,
+        properties_json=json.dumps(properties, allow_nan=False),
+        organizes_to_overlay=False,
+        has_overlay=False,
+        dependencies=[],
+        plugin_pull_properties=list(pull_properties),
+        plugin_build_properties=list(build_properties),
+        overlay_packages=[],
+        overlay_recommended_packages=[],
+        overlay_files=[],
+        overlay_script=None,
+        override_overlay=None,
+    )
+
+
+def _pull_state_yaml(part_properties):
+    """Marshal a minimal pull-state file body the Rust planner accepts."""
+
+    data = {
+        "assets": {},
+        "directories": set(),
+        "files": set(),
+        "outdated_dirs": [],
+        "outdated_files": [],
+        "part_properties": part_properties,
+        "partition": None,
+        "partitions_contents": {},
+        "project_options": {
+            "application_name": "test",
+            "arch_triplet": "",
+            "project_vars": {},
+            "project_vars_part_name": None,
+            "target_arch": "amd64",
+        },
+    }
+    return yaml.safe_dump(data)
+
+
+def _mutate(value):
+    """Return a value guaranteed to differ from the input."""
+
+    if value is None:
+        return "changed"
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)):
+        return value + 1
+    if isinstance(value, str):
+        return value + "!"
+    if isinstance(value, list):
+        return [*value, "changed"]
+    return {**value, "changed": True}
 
 
 class PartSnapshot:
@@ -53,6 +131,7 @@ class PartSnapshot:
         if build_slices is not None:
             properties["build-slices"] = build_slices
         self.properties = properties
+        self.properties_json = json.dumps(properties, allow_nan=False)
         self.organizes_to_overlay = part.organizes_to_overlay
         self.has_overlay = part.has_overlay
         self.dependencies = list(part.dependencies)
@@ -607,3 +686,335 @@ def test_changed_multielement_set_plugin_properties_rerun(tmp_path: Path) -> Non
 
     assert action.action_type == ActionType.RERUN
     assert action.reason == "'uv-extras' property changed"
+
+
+# --------------------------------------------------------------------------
+# Boundary oracles: property marshaling, action conversion, state inputs.
+# These pin the private planning boundary's observable behavior before the
+# performance follow-up phases change how values cross it.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(None, id="null"),
+        pytest.param(True, id="bool-true"),
+        pytest.param(False, id="bool-false"),
+        pytest.param(42, id="int"),
+        pytest.param(1.5, id="float"),
+        pytest.param("déjà-vu 日本語", id="unicode"),
+        pytest.param([1, "two", None, True], id="mixed-list"),
+        pytest.param({"nested": [3, 4], "deep": {"x": None}}, id="nested-dict"),
+        pytest.param([], id="empty-list"),
+        pytest.param({}, id="empty-dict"),
+    ],
+)
+def test_property_values_round_trip_through_state(value: Any) -> None:
+    """Non-default property values drive identical dirty checks after the bridge."""
+
+    properties = {"plugin": "nil", "custom-prop": value}
+    snapshot = _synthetic_snapshot("p1", properties, pull_properties=["custom-prop"])
+    matching_state = _pull_state_yaml(properties)
+    changed_state = _pull_state_yaml({"plugin": "nil", "custom-prop": _mutate(value)})
+    # A per-variant session: planning actions records plan-generated state in
+    # the cached planner session, so scenarios must not share one.
+    session_id = f"prop-roundtrip-{value!r}"
+
+    skip_actions = plan_actions(
+        [snapshot],
+        "PULL",
+        None,
+        "{}",
+        [("p1", "PULL", matching_state, _SYNTHETIC_STATE_MTIME_NS)],
+        False,
+        session_id=session_id,
+    )
+    assert len(skip_actions) == 1
+    assert skip_actions[0].action_type == ActionType.SKIP
+    assert skip_actions[0].reason == "already ran"
+
+    rerun_actions = plan_actions(
+        [snapshot],
+        "PULL",
+        None,
+        "{}",
+        [("p1", "PULL", changed_state, _SYNTHETIC_STATE_MTIME_NS)],
+        False,
+        session_id=session_id,
+    )
+    assert len(rerun_actions) == 1
+    assert rerun_actions[0].action_type == ActionType.RERUN
+    assert rerun_actions[0].reason == "'custom-prop' property changed"
+
+
+@pytest.mark.parametrize(
+    ("properties_json", "match"),
+    [
+        pytest.param("not json", "invalid properties JSON", id="malformed"),
+        pytest.param("[1, 2]", "must be a JSON object", id="non-object"),
+        pytest.param("null", "must be a JSON object", id="null"),
+    ],
+)
+def test_malformed_properties_json_raises_value_error(
+    properties_json: str, match: str
+) -> None:
+    """Malformed private-boundary property input raises a descriptive ValueError."""
+
+    snapshot = SimpleNamespace(
+        name="p1",
+        properties={"plugin": "nil"},
+        properties_json=properties_json,
+        organizes_to_overlay=False,
+        has_overlay=False,
+        dependencies=[],
+        plugin_pull_properties=[],
+        plugin_build_properties=[],
+        overlay_packages=[],
+        overlay_recommended_packages=[],
+        overlay_files=[],
+        overlay_script=None,
+        override_overlay=None,
+    )
+
+    with pytest.raises(ValueError, match=match):
+        plan_actions(
+            [snapshot],
+            "PULL",
+            None,
+            "{}",
+            [],
+            False,
+            session_id="malformed-properties",
+        )
+
+
+def test_state_yaml_unicode_map_keys_do_not_round_trip() -> None:
+    """Known baseline quirk: block-mapping keys skip quote unescaping.
+
+    PyYAML emits non-ASCII mapping keys double-quoted with ``\\uXXXX``
+    escapes; the Rust block-mapping parser keeps them verbatim instead of
+    unescaping, so such keys never compare equal to the snapshot's keys.
+    Recorded here as current behavior; not touched by the follow-up phases.
+    """
+
+    properties = {"plugin": "nil", "custom-prop": {"ключ": 1}}
+    snapshot = _synthetic_snapshot("p1", properties, pull_properties=["custom-prop"])
+    matching_state = _pull_state_yaml(properties)
+
+    actions = plan_actions(
+        [snapshot],
+        "PULL",
+        None,
+        "{}",
+        [("p1", "PULL", matching_state, _SYNTHETIC_STATE_MTIME_NS)],
+        False,
+        session_id="unicode-key-quirk",
+    )
+
+    assert [a.action_type for a in actions] == [ActionType.RERUN]
+    assert actions[0].reason == "'custom-prop' property changed"
+
+
+def _bridge_plan(
+    lifecycle: LifecycleManager,
+    target_step: Step,
+    *,
+    rerun: bool = False,
+    part_names: list[str] | None = None,
+) -> list[Action]:
+    """Call the bridge directly with the inputs plan_with_rust() would send.
+
+    Uses a fresh planner session per call: the session cache is
+    process-global and would otherwise carry plan-generated state between
+    scenarios. Unlike plan_with_rust(), the base layer hash is always None
+    here because the parity fixtures don't use overlays.
+    """
+
+    work_dir = lifecycle.project_info.dirs.work_dir
+    source_outdated = compute_source_outdated(
+        lifecycle._part_list,
+        work_dir,
+        cache_dir=lifecycle.project_info.cache_dir,
+        ignore_outdated=lifecycle._ignore_outdated,
+    )
+    flat = [(name, files, dirs) for name, (files, dirs) in source_outdated.items()]
+
+    return plan_actions(
+        _snapshot_parts(lifecycle),
+        target_step.name,
+        lifecycle.project_info._project_vars_part_name,
+        json.dumps(lifecycle.project_info.project_vars.marshal()),
+        _state_files(lifecycle),
+        bool(Features().enable_overlay),
+        rerun,
+        part_names,
+        None,
+        str(work_dir),
+        flat,
+        uuid.uuid4().hex,
+    )
+
+
+def test_full_action_parity_run(tmp_path: Path) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+
+    py_actions = lifecycle.plan(Step.BUILD)
+    rs_actions = _bridge_plan(lifecycle, Step.BUILD)
+
+    assert py_actions == rs_actions
+    assert all(a.action_type == ActionType.RUN for a in rs_actions)
+
+
+def test_full_action_parity_skip_with_state(tmp_path: Path) -> None:
+    lifecycle = _manager({"p1": {"plugin": "nil"}}, tmp_path)
+    with lifecycle.action_executor() as ctx:
+        ctx.execute(lifecycle.plan(Step.PULL))
+
+    py_actions = lifecycle.plan(Step.PULL)
+    rs_actions = _bridge_plan(lifecycle, Step.PULL)
+
+    assert py_actions == rs_actions
+    assert all(a.action_type == ActionType.SKIP for a in rs_actions)
+    assert all(a.properties == ActionProperties() for a in rs_actions)
+
+
+def test_full_action_parity_rerun_with_part_selection(tmp_path: Path) -> None:
+    lifecycle = _manager({"a": {"plugin": "nil"}, "b": {"plugin": "nil"}}, tmp_path)
+    with lifecycle.action_executor() as ctx:
+        ctx.execute(lifecycle.plan(Step.BUILD))
+
+    py_actions = lifecycle.plan(Step.BUILD, ["a"], rerun=True)
+    rs_actions = _bridge_plan(lifecycle, Step.BUILD, rerun=True, part_names=["a"])
+
+    assert py_actions == rs_actions
+    assert all(a.part_name == "a" for a in rs_actions)
+
+
+def test_full_action_parity_update_with_changed_files(tmp_path: Path) -> None:
+    lifecycle = _local_source_parity_manager(tmp_path)
+    source_file = tmp_path / "source" / "file.txt"
+    source_file.write_text("before")
+    state_path = tmp_path / "parts" / "p1" / "state" / "pull"
+    states.PullState(
+        part_properties=get_part_properties(
+            lifecycle._part_list[0], part_list=lifecycle._part_list
+        ),
+        project_options=ProjectOptions.from_project_info(lifecycle.project_info),
+    ).write(state_path)
+    source_file.write_text("after")
+    new_mtime = state_path.stat().st_mtime_ns + 1_000_000
+    os.utime(source_file, ns=(new_mtime, new_mtime))
+
+    py_actions = lifecycle.plan(Step.PULL)
+    rs_actions = _bridge_plan(lifecycle, Step.PULL)
+
+    assert py_actions == rs_actions
+    assert len(rs_actions) == 1
+    assert rs_actions[0].action_type == ActionType.UPDATE
+    assert rs_actions[0].reason == "source changed"
+    assert rs_actions[0].properties.changed_files == ["file.txt"]
+    assert rs_actions[0].properties.changed_dirs == []
+
+
+def test_out_of_range_int_property_raises_value_error(tmp_path: Path) -> None:
+    """Ints beyond signed 64-bit keep the old extractor's rejection.
+
+    The JSON encoder would accept them, but serde_json and the state-file
+    parser can't round-trip them. The execution session already rejects
+    them at manager construction; the snapshot-level guard covers direct
+    bridge users.
+    """
+
+    for value in (2**63, -(2**63 + 1)):
+        with pytest.raises(ValueError, match="unsupported property value type"):
+            _manager({"p1": {"plugin": "nil", "source-depth": value}}, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(2**63, id="above-max"),
+        pytest.param(-(2**63 + 1), id="below-min"),
+        pytest.param(2**64, id="lossy-f64"),
+    ],
+)
+def test_validate_property_values_rejects_out_of_range_ints(value: int) -> None:
+    """The snapshot-level guard mirrors the old extractor's i64 bound."""
+
+    with pytest.raises(ValueError, match="outside the range"):
+        _validate_property_values({"custom-prop": value})
+
+
+def test_validate_property_values_allows_json_round_trip_values() -> None:
+    """In-range ints, floats, and long digit strings must not be rejected."""
+
+    _validate_property_values(
+        {
+            "int": 2**62,
+            "negative": -(2**62),
+            "float": 1.5,
+            "digit-string": "9" * 25,
+            "nested": [None, True, {"deep": (1, 2)}],
+        }
+    )
+
+
+def _local_source_parity_manager(work_dir: Path) -> LifecycleManager:
+    source = work_dir / "source"
+    source.mkdir(exist_ok=True)
+    return _manager({"p1": {"plugin": "nil", "source": str(source)}}, work_dir)
+
+
+def test_full_action_parity_skip_with_project_vars(tmp_path: Path) -> None:
+    lifecycle = _manager(
+        {"p1": {"plugin": "nil"}},
+        tmp_path,
+        project_vars=ProjectVarInfo.unmarshal({"version": {"part_name": "p1"}}),
+    )
+    with lifecycle.action_executor() as ctx:
+        ctx.execute(lifecycle.plan(Step.PULL))
+
+    py_actions = lifecycle.plan(Step.PULL)
+    rs_actions = _bridge_plan(lifecycle, Step.PULL)
+
+    assert py_actions == rs_actions
+    assert rs_actions[0].action_type == ActionType.SKIP
+    assert rs_actions[0].project_vars.marshal() == {
+        "version": {"value": None, "updated": False, "part-name": "p1"}
+    }
+
+
+def test_synthetic_state_inputs_drive_dirty_checks() -> None:
+    """Explicit state tuples not present on disk still drive planning."""
+
+    snapshot = _synthetic_snapshot(
+        "p1", {"plugin": "nil", "custom-prop": "v1"}, pull_properties=["custom-prop"]
+    )
+    state_yaml = _pull_state_yaml({"plugin": "nil", "custom-prop": "v1"})
+
+    skip_actions = plan_actions(
+        [snapshot],
+        "PULL",
+        None,
+        "{}",
+        [("p1", "PULL", state_yaml, _SYNTHETIC_STATE_MTIME_NS)],
+        False,
+        session_id="synthetic-state",
+    )
+    assert [a.action_type for a in skip_actions] == [ActionType.SKIP]
+
+    # A changed fingerprint (different mtime and text) reconciles the cached
+    # session; the reload path must produce the same dirty decision.
+    changed_yaml = _pull_state_yaml({"plugin": "nil", "custom-prop": "v2"})
+    rerun_actions = plan_actions(
+        [snapshot],
+        "PULL",
+        None,
+        "{}",
+        [("p1", "PULL", changed_yaml, _SYNTHETIC_STATE_MTIME_NS + 1)],
+        False,
+        session_id="synthetic-state",
+    )
+    assert [a.action_type for a in rerun_actions] == [ActionType.RERUN]
+    assert rerun_actions[0].reason == "'custom-prop' property changed"
