@@ -12,6 +12,13 @@ pub enum PartsError {
     /// A dependency cycle in the parts definition
     /// (Python: `errors.PartDependencyCycle`).
     DependencyCycle { part_names: Option<Vec<String>> },
+    /// An operation requires an unavailable feature (Python: `errors.FeatureError`).
+    Feature {
+        message: String,
+        details: Option<String>,
+    },
+    /// A requested part is absent (Python: `errors.InvalidPartName`).
+    InvalidPartName { part_name: String },
     /// An invalid fileset entry (Python: `errors.FilesetError`).
     Fileset { name: String, message: String },
     /// Source file missing on copy (Python: `errors.CopyFileNotFound`).
@@ -67,6 +74,8 @@ impl PartsError {
     pub fn python_class(&self) -> &'static str {
         match self {
             PartsError::DependencyCycle { .. } => "PartDependencyCycle",
+            PartsError::Feature { .. } => "FeatureError",
+            PartsError::InvalidPartName { .. } => "InvalidPartName",
             PartsError::Fileset { .. } => "FilesetError",
             PartsError::FileCopyNotFound { .. } => "CopyFileNotFound",
             PartsError::CopyTree { .. } => "CopyTreeError",
@@ -86,6 +95,10 @@ impl PartsError {
         match self {
             PartsError::DependencyCycle { .. } => {
                 "A circular dependency chain was detected.".to_string()
+            }
+            PartsError::Feature { message, .. } => message.clone(),
+            PartsError::InvalidPartName { part_name } => {
+                format!("A part named {part_name:?} is not defined in the parts list.")
             }
             PartsError::Fileset { name, .. } => {
                 format!("Error processing fileset {name:?}")
@@ -130,6 +143,8 @@ impl PartsError {
             PartsError::DependencyCycle { part_names } => part_names
                 .as_ref()
                 .map(|names| format!("Part processing order: {}", names.join(" -> "))),
+            PartsError::Feature { details, .. } => details.clone(),
+            PartsError::InvalidPartName { .. } => None,
             PartsError::Fileset { message, .. } => Some(message.clone()),
             PartsError::FileCopyNotFound { .. }
             | PartsError::CopyTree { .. }
@@ -154,6 +169,10 @@ impl PartsError {
         match self {
             PartsError::DependencyCycle { .. } => {
                 Some("Review the parts definition to remove dependency cycles.".to_string())
+            }
+            PartsError::Feature { .. } => Some("This operation cannot be executed.".to_string()),
+            PartsError::InvalidPartName { .. } => {
+                Some("Review the parts definition and make sure it's correct.".to_string())
             }
             PartsError::Fileset { .. } => None,
             PartsError::FileCopyNotFound { .. }

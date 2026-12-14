@@ -411,12 +411,24 @@ impl StateManager {
         crate::steps::dependency_prerequisite_step(step, false, false, false)?;
 
         let info = self.parts.get(part_name)?;
-        let dependencies = info.dependencies.clone();
         let organizes_to_overlay = info.organizes_to_overlay;
+        let nodes: Vec<crate::planner_helpers::PartNode> = self
+            .parts
+            .values()
+            .map(|part| crate::planner_helpers::PartNode {
+                name: part.name.clone(),
+                dependencies: part.dependencies.clone(),
+                organizes_to_overlay: part.organizes_to_overlay,
+                has_overlay: part.has_overlay,
+                build_slices: vec![],
+            })
+            .collect();
+        let part_node = nodes.iter().find(|part| part.name == part_name)?;
+        let dependencies = crate::planner_helpers::part_dependencies(part_node, &nodes, true);
         let mut changed_dependencies: Vec<(String, Step)> = Vec::new();
 
         for dependency in dependencies {
-            let Some(dep_part) = self.parts.get(&dependency) else {
+            let Some(dep_part) = self.parts.get(&dependency.name) else {
                 continue;
             };
             let dep_prerequisite = crate::steps::dependency_prerequisite_step(
@@ -428,14 +440,14 @@ impl StateManager {
             let Some(dep_prerequisite) = dep_prerequisite else {
                 continue;
             };
-            let dependency_changed = match self.state_db.get(&dependency, dep_prerequisite) {
+            let dependency_changed = match self.state_db.get(&dependency.name, dep_prerequisite) {
                 Some(dep_stw) => dep_stw.is_newer_than(stw),
                 None => true,
             };
             if dependency_changed
-                || self.should_step_run(&dependency, dep_prerequisite, self.overlay_enabled)
+                || self.should_step_run(&dependency.name, dep_prerequisite, self.overlay_enabled)
             {
-                changed_dependencies.push((dependency.clone(), dep_prerequisite));
+                changed_dependencies.push((dependency.name, dep_prerequisite));
             }
         }
 

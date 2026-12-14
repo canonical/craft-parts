@@ -183,7 +183,7 @@ pub fn plan_actions(
             overlay_enabled,
             Box::new(|part_name| source_outdated_thread_map().get(part_name).cloned()),
         )
-        .map_err(map_parts_error)?,
+        .map_err(|err| map_parts_error(py, err))?,
     };
 
     // Load stored layer hashes for overlay planning (parts/<name>/state/
@@ -203,7 +203,7 @@ pub fn plan_actions(
 
     let actions = sequencer
         .plan(target, part_names.as_deref(), rerun)
-        .map_err(map_parts_error)?;
+        .map_err(|err| map_parts_error(py, err))?;
 
     SEQUENCER_CACHE.with(|c| {
         *c.borrow_mut() = Some((cache_key, sequencer));
@@ -217,8 +217,102 @@ pub fn plan_actions(
     Ok(py_actions)
 }
 
-fn map_parts_error(err: PartsError) -> PyErr {
-    PyValueError::new_err(format!("{err}"))
+fn map_parts_error(py: Python<'_>, err: PartsError) -> PyErr {
+    match build_python_error(py, err) {
+        Ok(error) => error,
+        Err(error) => error,
+    }
+}
+
+fn build_python_error(py: Python<'_>, err: PartsError) -> PyResult<PyErr> {
+    if let PartsError::CopyIo { message } | PartsError::CopyLink { message } = &err {
+        return Ok(pyo3::exceptions::PyOSError::new_err(message.clone()));
+    }
+    let error_class = py
+        .import("craft_parts.errors")?
+        .getattr(err.python_class())?;
+    let kwargs = pyo3::types::PyDict::new(py);
+    match err {
+        PartsError::SortParts(inner) => Ok(map_parts_error(py, *inner)),
+        PartsError::DependencyCycle { part_names } => {
+            kwargs.set_item("part_names", part_names)?;
+            Ok(PyErr::from_value(error_class.call((), Some(&kwargs))?))
+        }
+        PartsError::Feature { message, details } => {
+            kwargs.set_item("message", message)?;
+            kwargs.set_item("details", details)?;
+            Ok(PyErr::from_value(error_class.call((), Some(&kwargs))?))
+        }
+        PartsError::InvalidPartName { part_name } => {
+            Ok(PyErr::from_value(error_class.call1((part_name,))?))
+        }
+        PartsError::Fileset { name, message } => {
+            kwargs.set_item("name", name)?;
+            kwargs.set_item("message", message)?;
+            Ok(PyErr::from_value(error_class.call((), Some(&kwargs))?))
+        }
+        PartsError::FileCopyNotFound { message } => {
+            Ok(PyErr::from_value(error_class.call1((message,))?))
+        }
+        PartsError::CopyTree { message } => Ok(PyErr::from_value(error_class.call1((message,))?)),
+        PartsError::CopyIo { message } | PartsError::CopyLink { message } => {
+            Ok(pyo3::exceptions::PyOSError::new_err(message))
+        }
+        PartsError::Organize { part_name, message } => {
+            kwargs.set_item("part_name", part_name)?;
+            kwargs.set_item("message", message)?;
+            Ok(PyErr::from_value(error_class.call((), Some(&kwargs))?))
+        }
+        PartsError::InvalidAction { message } => {
+            Ok(PyErr::from_value(error_class.call1((message,))?))
+        }
+        PartsError::BuildSlicesEnvironment => Ok(PyErr::from_value(error_class.call((), None)?)),
+        PartsError::ScriptletRun {
+            part_name,
+            scriptlet_name,
+            exit_code,
+            stderr,
+        } => {
+            kwargs.set_item("part_name", part_name)?;
+            kwargs.set_item("scriptlet_name", scriptlet_name)?;
+            kwargs.set_item("exit_code", exit_code)?;
+            kwargs.set_item("stderr", pyo3::types::PyBytes::new(py, stderr.as_bytes()))?;
+            Ok(PyErr::from_value(error_class.call((), Some(&kwargs))?))
+        }
+        PartsError::PartFilesConflict {
+            part_name,
+            other_part_name,
+            conflicting_files,
+            partition,
+        } => {
+            kwargs.set_item("part_name", part_name)?;
+            kwargs.set_item("other_part_name", other_part_name)?;
+            kwargs.set_item("conflicting_files", python_paths(py, conflicting_files)?)?;
+            kwargs.set_item("partition", partition)?;
+            Ok(PyErr::from_value(error_class.call((), Some(&kwargs))?))
+        }
+        PartsError::OverlayStageConflict {
+            part_name,
+            overlay_part_name,
+            conflicting_files,
+            partition,
+        } => {
+            kwargs.set_item("part_name", part_name)?;
+            kwargs.set_item("overlay_part_name", overlay_part_name)?;
+            kwargs.set_item("conflicting_files", python_paths(py, conflicting_files)?)?;
+            kwargs.set_item("partition", partition)?;
+            Ok(PyErr::from_value(error_class.call((), Some(&kwargs))?))
+        }
+    }
+}
+
+fn python_paths<'py>(py: Python<'py>, paths: Vec<String>) -> PyResult<Bound<'py, PyList>> {
+    let path_class = py.import("pathlib")?.getattr("Path")?;
+    let result = PyList::empty(py);
+    for path in paths {
+        result.append(path_class.call1((path,))?)?;
+    }
+    Ok(result)
 }
 
 fn action_to_py(py: Python<'_>, action: Action) -> PyResult<pyo3::Py<pyo3::PyAny>> {
@@ -546,12 +640,15 @@ mod tests {
                 .unwrap()
                 .call((), Some(&kwargs))
                 .unwrap();
-            let error = map_parts_error(PartsError::PartFilesConflict {
-                part_name: "foo".to_string(),
-                other_part_name: "bar".to_string(),
-                conflicting_files: vec!["file1".to_string(), "file2".to_string()],
-                partition: Some("test".to_string()),
-            });
+            let error = map_parts_error(
+                py,
+                PartsError::PartFilesConflict {
+                    part_name: "foo".to_string(),
+                    other_part_name: "bar".to_string(),
+                    conflicting_files: vec!["file1".to_string(), "file2".to_string()],
+                    partition: Some("test".to_string()),
+                },
+            );
 
             assert_error_matches(
                 &error.value(py),
@@ -587,12 +684,15 @@ mod tests {
                 .unwrap()
                 .call((), Some(&kwargs))
                 .unwrap();
-            let error = map_parts_error(PartsError::ScriptletRun {
-                part_name: "foo".to_string(),
-                scriptlet_name: "override-build".to_string(),
-                exit_code: 42,
-                stderr: "first\n+ command\nfailure".to_string(),
-            });
+            let error = map_parts_error(
+                py,
+                PartsError::ScriptletRun {
+                    part_name: "foo".to_string(),
+                    scriptlet_name: "override-build".to_string(),
+                    exit_code: 42,
+                    stderr: "first\n+ command\nfailure".to_string(),
+                },
+            );
 
             assert_error_matches(
                 &error.value(py),
@@ -607,6 +707,28 @@ mod tests {
                     "stderr",
                 ],
             );
+        });
+    }
+
+    #[test]
+    fn mapped_io_error_uses_builtin_os_error() {
+        Python::attach(|py| {
+            import_python_errors(py);
+            let expected = py
+                .import("builtins")
+                .unwrap()
+                .getattr("OSError")
+                .unwrap()
+                .call1(("io failed",))
+                .unwrap();
+            let error = map_parts_error(
+                py,
+                PartsError::CopyIo {
+                    message: "io failed".to_string(),
+                },
+            );
+
+            assert_error_matches(&error.value(py), &expected, &["args"]);
         });
     }
 }

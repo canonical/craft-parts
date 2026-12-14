@@ -231,15 +231,28 @@ impl Sequencer {
         rerun: bool,
     ) -> Result<Vec<Action>, PartsError> {
         if target_step == Step::Overlay && !self.overlay_enabled {
-            return Err(PartsError::Fileset {
-                name: "overlay".to_string(),
+            return Err(PartsError::Feature {
                 message: "Overlay step is not supported.".to_string(),
+                details: None,
             });
         }
         self.actions.clear();
-        let selected = match part_names {
-            Some(names) => names.to_vec(),
-            None => self.parts.iter().map(|p| p.name.clone()).collect(),
+        let selected: Vec<String> = match part_names {
+            Some(names) if !names.is_empty() => {
+                for name in names {
+                    if self.part(name).is_none() {
+                        return Err(PartsError::InvalidPartName {
+                            part_name: name.clone(),
+                        });
+                    }
+                }
+                self.parts
+                    .iter()
+                    .filter(|part| names.contains(&part.name))
+                    .map(|part| part.name.clone())
+                    .collect()
+            }
+            _ => self.parts.iter().map(|p| p.name.clone()).collect(),
         };
         self.add_all_actions(target_step, &selected, None, rerun)?;
         Ok(std::mem::take(&mut self.actions))

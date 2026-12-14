@@ -516,11 +516,14 @@ def test_recursive_dirty_report_produces_complete_action_reason(
     actions = lifecycle.plan(Step.BUILD)
 
     p1_build_action = _action(actions, "p1", Step.BUILD)
+    p2_build_action = _action(actions, "p2", Step.BUILD)
     p2_stage_action = _action(actions, "p2", Step.STAGE)
     assert p1_build_action.action_type == ActionType.RERUN
     assert p1_build_action.reason == "dependencies changed"
-    assert p2_stage_action.action_type == ActionType.RERUN
-    assert p2_stage_action.reason == "stage for part 'p3' changed"
+    assert p2_build_action.action_type == ActionType.RERUN
+    assert p2_build_action.reason == "stage for part 'p3' changed"
+    assert p2_stage_action.action_type == ActionType.RUN
+    assert p2_stage_action.reason == "required to build 'p1'"
 
 
 def test_unchanged_multielement_set_plugin_properties_skip(tmp_path: Path) -> None:
