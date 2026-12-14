@@ -511,29 +511,45 @@ class StepHandler:
         self, step: Step, scriptlet_name: str, stream: socket.socket
     ) -> selectors.BaseSelector:
         selector = selectors.SelectSelector()
+        pending: dict[socket.socket, bytes] = {}
+
+        def _is_complete_json(data: bytes) -> bool:
+            try:
+                json.loads(data.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return False
+            return True
 
         def accept(sock: socket.socket, _mask: int) -> None:
             conn, _ = sock.accept()
             selector.register(conn, selectors.EVENT_READ, read)
 
         def read(conn: socket.socket, _mask: int) -> None:
-            data = conn.recv(1024)
-            logger.debug(f"ctl server received: {data!s}")
-            if not data:
+            chunk = conn.recv(4096)
+            logger.debug(f"ctl server received: {chunk!s}")
+            if not chunk and not pending.get(conn):
+                pending.pop(conn, None)
                 selector.unregister(conn)
                 conn.close()
+                return
+
+            # A request can be larger than one recv(), so buffer it until it
+            # is a complete JSON message (or the client closes the connection).
+            data = pending.pop(conn, b"") + chunk
+            if chunk and not _is_complete_json(data):
+                pending[conn] = data
                 return
 
             try:
                 retval = self._handle_control_api(
                     step, scriptlet_name, data.decode("utf-8")
                 )
-                conn.send((f"OK {retval!s}\n" if retval else "OK\n").encode())
+                conn.sendall((f"OK {retval!s}\n" if retval else "OK\n").encode())
             except errors.PluginBuildError:
                 # If craftctl default raises PluginBuildError, pass it upwards.
                 raise
             except errors.PartsError as error:
-                conn.send(f"ERR {error!s}\n".encode())
+                conn.sendall(f"ERR {error!s}\n".encode())
 
         selector.register(stream, selectors.EVENT_READ, accept)
 

@@ -28,11 +28,12 @@ class _FakeSocket:
     def listen(self, n: int):
         pass
 
-    def send(self, data: bytes) -> None:
+    def sendall(self, data: bytes) -> None:
         self.data = data
 
     def recv(self, n: int) -> bytes:
-        return self._buffer
+        data, self._buffer = self._buffer[:n], self._buffer[n:]
+        return data
 
     def connect(self, path: str):
         pass

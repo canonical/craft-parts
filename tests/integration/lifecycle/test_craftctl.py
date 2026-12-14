@@ -206,6 +206,61 @@ def test_craftctl_set(new_dir, partitions):
     assert lf.project_info.get_project_var("myvar") == "myvalue"
 
 
+def test_craftctl_set_long_value(new_dir, partitions):
+    """A value larger than one socket read is set completely."""
+    long_value = "x" * 3000
+    parts_yaml = textwrap.dedent(
+        f"""\
+        parts:
+          foo:
+            plugin: nil
+            override-pull: |
+              craftctl set myvar={long_value}
+        """
+    )
+    parts = yaml.safe_load(parts_yaml)
+
+    lf = craft_parts.LifecycleManager(
+        parts,
+        application_name="test_set",
+        cache_dir=new_dir,
+        project_vars_part_name="foo",
+        project_vars={"myvar": ""},
+        partitions=partitions,
+    )
+    with lf.action_executor() as ctx:
+        ctx.execute(Action("foo", Step.PULL))
+    assert lf.project_info.get_project_var("myvar") == long_value
+
+
+def test_craftctl_get_long_value(new_dir, partitions, capfd):
+    """A value larger than one socket read is returned completely."""
+    long_value = "\u00e9" * 3000
+    parts_yaml = textwrap.dedent(
+        """\
+        parts:
+          foo:
+            plugin: nil
+            override-pull: |
+              craftctl get myvar
+        """
+    )
+    parts = yaml.safe_load(parts_yaml)
+
+    lf = craft_parts.LifecycleManager(
+        parts,
+        application_name="test_set",
+        cache_dir=new_dir,
+        project_vars_part_name="foo",
+        project_vars={"myvar": long_value},
+        partitions=partitions,
+    )
+    with lf.action_executor() as ctx:
+        ctx.execute(Action("foo", Step.PULL))
+
+    assert capfd.readouterr().out == f"{long_value}\n"
+
+
 def test_craftctl_set_nested(new_dir, partitions):
     parts_yaml = textwrap.dedent(
         """\
