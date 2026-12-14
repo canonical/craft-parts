@@ -152,6 +152,36 @@ def test_craftctl_default(new_dir, partitions, capfd, mocker):
         assert Path("prime/ovl.txt").exists()
 
 
+def test_craftctl_default_runs_builtin_at_request_point(new_dir):
+    parts_yaml = textwrap.dedent(
+        """\
+        parts:
+          foo:
+            plugin: dump
+            source: foo
+            override-pull: craftctl default
+            override-build: |
+              craftctl default
+              test -f "$CRAFT_PART_INSTALL/foo.txt"
+            override-stage: |
+              craftctl default
+              test -f foo.txt
+            override-prime: |
+              craftctl default
+              test -f foo.txt
+        """
+    )
+    parts = yaml.safe_load(parts_yaml)
+    Path("foo").mkdir()
+    Path("foo/foo.txt").touch()
+    lifecycle = craft_parts.LifecycleManager(
+        parts, application_name="test_ctl_default_order", cache_dir=new_dir
+    )
+
+    with lifecycle.action_executor() as context:
+        context.execute(lifecycle.plan(Step.PRIME))
+
+
 def test_craftctl_default_arguments(new_dir, partitions, capfd):
     parts_yaml = textwrap.dedent(
         """\

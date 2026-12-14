@@ -11,32 +11,43 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use pyo3::prelude::*;
+
 use crate::actions::{Action, ActionProperties, ActionType};
 use crate::backend::{LifecycleBackend, PartDirs};
-use crate::lifecycle_error::PartsError;
+use crate::lifecycle_error::{ExecutionError, PartsError};
 use crate::states::{MigrationContents, MigrationState, StepStateData};
 use crate::steps::Step;
 
 /// Remove a directory entry (file, symlink, or tree).
 /// Mirrors `part_handler._remove`.
-pub fn remove_entry(path: &Path) {
-    if path.is_symlink() || path.is_file() {
-        let _ = fs::remove_file(path);
+pub fn remove_entry(path: &Path) -> Result<(), ExecutionError> {
+    let result = if path.is_symlink() || path.is_file() {
+        fs::remove_file(path)
     } else if path.is_dir() {
-        let _ = fs::remove_dir_all(path);
+        fs::remove_dir_all(path)
+    } else {
+        Ok(())
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_err(error)),
     }
 }
 
 /// Execute the built-in handlers and action dispatch.
 pub struct Executor<'a> {
-    backend: &'a dyn LifecycleBackend,
-    parts: Vec<PartExecutionData>,
+    pub(crate) backend: &'a dyn LifecycleBackend,
+    pub(crate) parts: Vec<PartExecutionData>,
     dirs: BTreeMap<String, PartDirs>,
     partitions: Vec<String>,
-    overlay_enabled: bool,
+    pub(crate) overlay_enabled: bool,
     partitions_enabled: bool,
-    base_layer_hash: Option<Vec<u8>>,
-    track_stage_packages: bool,
+    pub(crate) base_layer_hash: Option<Vec<u8>>,
+    pub(crate) track_stage_packages: bool,
+    pub(crate) work_dir: PathBuf,
+    overlay_viewers: std::collections::HashSet<String>,
 }
 
 /// The execution-relevant part data (from the snapshot).
@@ -44,6 +55,8 @@ pub struct Executor<'a> {
 pub struct PartExecutionData {
     pub name: String,
     pub properties: BTreeMap<String, serde_json::Value>,
+    pub part_src_subdir: PathBuf,
+    pub part_build_subdir: PathBuf,
     pub stage_files: Vec<String>,
     pub partitions: Vec<String>,
     pub default_partition: String,
@@ -52,6 +65,12 @@ pub struct PartExecutionData {
     pub has_overlay: bool,
     pub organizes_to_overlay: bool,
 }
+
+pub type MigrationResult = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>;
+pub type ChrootResult = (
+    MigrationResult,
+    Option<(BTreeSet<String>, BTreeSet<String>)>,
+);
 
 impl<'a> Executor<'a> {
     pub fn new(
@@ -75,6 +94,7 @@ impl<'a> Executor<'a> {
                 )
             })
             .collect();
+        let overlay_viewers = compute_overlay_viewers(&parts);
         Executor {
             backend,
             parts,
@@ -84,6 +104,8 @@ impl<'a> Executor<'a> {
             partitions_enabled: true,
             base_layer_hash,
             track_stage_packages,
+            work_dir: work_dir.to_path_buf(),
+            overlay_viewers,
         }
     }
 
@@ -94,45 +116,106 @@ impl<'a> Executor<'a> {
     /// Prepare the execution environment. Mirrors `Executor.prologue`
     /// (executor.py:109-142): build packages, build snaps, build slices,
     /// plugin environment validation, then prologue callbacks.
-    pub fn prologue(&self) -> Result<(), PartsError> {
-        // _install_build_packages: consolidated build packages for all parts.
-        let mut build_packages: std::collections::BTreeSet<String> = Default::default();
+    pub fn prologue(&self) -> Result<(), ExecutionError> {
+        self.backend.ensure_all_parts()?;
+        let mut build_packages: std::collections::BTreeSet<String> = self
+            .backend
+            .get_extra_build_packages()?
+            .into_iter()
+            .collect();
         for part in &self.parts {
             build_packages.extend(self.backend.get_build_packages(&part.name)?);
         }
-        if !build_packages.is_empty() {
-            let packages: Vec<String> = build_packages.into_iter().collect();
-            self.backend.install_packages(&packages)?;
-        }
+        let packages: Vec<String> = build_packages.into_iter().collect();
+        self.backend.install_packages(&packages)?;
 
-        // _install_build_snaps: required + extra build snaps.
         let mut required_build_snaps: std::collections::BTreeSet<String> = Default::default();
         for part in &self.parts {
             required_build_snaps.extend(self.backend.get_build_snaps(&part.name)?);
         }
-        if !required_build_snaps.is_empty() {
-            let snaps: Vec<String> = required_build_snaps.into_iter().collect();
-            self.backend.install_build_snaps(&snaps)?;
+        let extra_build_snaps: std::collections::BTreeSet<String> = self
+            .backend
+            .get_extra_build_snaps()?
+            .into_iter()
+            .filter(|snap| !required_build_snaps.contains(snap))
+            .collect();
+        if (!required_build_snaps.is_empty() || !extra_build_snaps.is_empty())
+            && !self.backend.is_inside_container()?
+        {
+            if !extra_build_snaps.is_empty() {
+                let snaps: Vec<String> = extra_build_snaps.into_iter().collect();
+                self.backend.install_build_snaps(&snaps, false)?;
+            }
+            if !required_build_snaps.is_empty() {
+                let snaps: Vec<String> = required_build_snaps.into_iter().collect();
+                self.backend.install_build_snaps(&snaps, true)?;
+            }
         }
 
-        // _cut_build_slices: routed through the backend (chisel +
-        // SlicesState bookkeeping live Python-side); stale-state deletion
-        // when no slices are requested is the backend's responsibility.
-        self.backend.cut_build_slices()?;
+        let build_slices: BTreeSet<String> = self
+            .parts
+            .iter()
+            .flat_map(|part| spec_list(&part.properties, &["build-slices"]))
+            .collect();
+        let slices_dir = self.work_dir.join("build-slices");
+        let slices_state_file = self.work_dir.join("build_slices_state.yaml");
+        if build_slices.is_empty() {
+            let _ = fs::remove_file(slices_state_file);
+            if slices_dir.exists() {
+                self.backend.remove_dir_all(&slices_dir)?;
+            }
+        } else {
+            let slices: Vec<String> = build_slices.into_iter().collect();
+            if self.backend.build_slices_match(&slices)? {
+                self.prepare_build_slices_root(&slices_dir)?;
+            } else {
+                if slices_dir.exists() {
+                    self.backend.remove_dir_all(&slices_dir)?;
+                }
+                fs::create_dir_all(&slices_dir).map_err(io_err)?;
+                self.backend.cut_build_slices(&slices, &slices_dir)?;
+                self.prepare_build_slices_root(&slices_dir)?;
+                write_slices_state(&slices_state_file, &slices)?;
+            }
+        }
 
-        // _verify_plugin_environment: routed via backend per part.
         for part in &self.parts {
-            // Parts with build-slices validate inside the step chroot.
             if spec_list(&part.properties, &["build-slices"]).is_empty() {
                 self.backend.verify_plugin_environment(&part.name)?;
             }
         }
 
-        self.backend.run_prologue()
+        if self.backend.overlay_cache_level()? == 0
+            && self.parts.iter().any(|part| {
+                !spec_list(&part.properties, &["overlay-packages"]).is_empty()
+                    || !spec_list(&part.properties, &["overlay-recommended-packages"]).is_empty()
+            })
+        {
+            let mount = self.backend.enter_package_cache_mount()?;
+            let result = (|| {
+                self.backend.run_configure_overlay()?;
+                self.backend.refresh_overlay_packages(&mount)
+            })();
+            let exit_result = self.backend.exit_mount(&mount);
+            result?;
+            exit_result?;
+        }
+        self.backend.run_prologue()?;
+        self.backend.set_stage_packages_filters()
+    }
+
+    fn prepare_build_slices_root(&self, slices_dir: &Path) -> Result<(), ExecutionError> {
+        for mountpoint in ["dev", "proc", "sys"] {
+            fs::create_dir_all(slices_dir.join(mountpoint)).map_err(io_err)?;
+        }
+        if !slices_dir.join("bin/bash").is_file() {
+            return Err(PartsError::BuildSlicesEnvironment.into());
+        }
+        Ok(())
     }
 
     /// Finish the execution environment. Mirrors `Executor.epilogue`.
-    pub fn epilogue(&self) -> Result<(), PartsError> {
+    pub fn epilogue(&self) -> Result<(), ExecutionError> {
         self.backend.run_epilogue()
     }
 
@@ -144,7 +227,7 @@ impl<'a> Executor<'a> {
         initial_step: Step,
         part_names: Option<&[String]>,
         work_dir: &Path,
-    ) -> Result<(), PartsError> {
+    ) -> Result<(), ExecutionError> {
         let mut selected_steps: Vec<Step> = initial_step
             .next_steps(self.overlay_enabled)
             .into_iter()
@@ -152,13 +235,24 @@ impl<'a> Executor<'a> {
         selected_steps.insert(0, initial_step);
         selected_steps.reverse();
 
+        if let Some(names) = part_names {
+            for name in names {
+                if self.part(name).is_none() {
+                    return Err(PartsError::InvalidPartName {
+                        part_name: name.clone(),
+                    }
+                    .into());
+                }
+            }
+        }
+        let clean_all = part_names.is_none() || part_names.is_some_and(|names| names.is_empty());
         let selected_parts: Vec<&PartExecutionData> = match part_names {
-            Some(names) => self
+            Some(names) if !clean_all => self
                 .parts
                 .iter()
                 .filter(|p| names.contains(&p.name))
                 .collect(),
-            None => self.parts.iter().collect(),
+            _ => self.parts.iter().collect(),
         };
 
         for part in selected_parts {
@@ -169,27 +263,156 @@ impl<'a> Executor<'a> {
         }
 
         // Top-level directory removal when no specific parts given.
-        if part_names.is_none() {
-            for prime_dir in self.dirs.values().flat_map(|d| d.prime_dirs.values()) {
+        if clean_all {
+            for prime_dir in partition_dirs(work_dir, &self.partitions, "prime") {
                 if prime_dir.exists() {
-                    let _ = std::fs::remove_dir_all(prime_dir);
+                    remove_entry(&prime_dir)?;
                 }
             }
             if initial_step <= Step::Stage {
-                for stage_dir in self.dirs.values().flat_map(|d| d.stage_dirs.values()) {
+                for stage_dir in partition_dirs(work_dir, &self.partitions, "stage") {
                     if stage_dir.exists() {
-                        let _ = std::fs::remove_dir_all(stage_dir);
+                        remove_entry(&stage_dir)?;
+                    }
+                }
+                let backstage = work_dir.join("backstage");
+                if backstage.exists() {
+                    remove_entry(&backstage)?;
+                }
+            }
+            if initial_step <= Step::Build {
+                let partition_dir = work_dir.join("partitions");
+                if partition_dir.exists() {
+                    remove_entry(&partition_dir)?;
+                }
+            }
+            if initial_step <= Step::Overlay {
+                for overlay_dir in partition_dirs(work_dir, &self.partitions, "overlay") {
+                    if overlay_dir.exists() {
+                        remove_entry(&overlay_dir)?;
                     }
                 }
             }
             if initial_step <= Step::Pull {
                 let parts_dir = work_dir.join("parts");
                 if parts_dir.exists() {
-                    let _ = std::fs::remove_dir_all(parts_dir);
+                    remove_entry(&parts_dir)?;
                 }
             }
         }
+        if clean_all {
+            self.backend.remove_alias_symlinks(initial_step)?;
+        }
         Ok(())
+    }
+
+    fn load_part_migration_states(
+        &self,
+        step: Step,
+    ) -> Result<BTreeMap<String, crate::migration::MigrationContentsData>, ExecutionError> {
+        let mut states = BTreeMap::new();
+        for part in &self.parts {
+            let path = self.dirs[&part.name]
+                .part_state_dir
+                .join(step.state_file_name());
+            if !path.is_file() {
+                continue;
+            }
+            let yaml = fs::read_to_string(path).map_err(io_err)?;
+            let Some(state) = crate::state_manager::parse_state(step, &yaml)? else {
+                continue;
+            };
+            let base = state.base();
+            states.insert(
+                part.name.clone(),
+                crate::migration::MigrationContentsData {
+                    partition: base.partition.clone(),
+                    files: base.files.iter().cloned().collect(),
+                    directories: base.directories.iter().cloned().collect(),
+                    partitions_contents: base
+                        .partitions_contents
+                        .iter()
+                        .map(|(partition, contents)| {
+                            (
+                                partition.clone(),
+                                (
+                                    contents.files.iter().cloned().collect(),
+                                    contents.directories.iter().cloned().collect(),
+                                ),
+                            )
+                        })
+                        .collect(),
+                },
+            );
+        }
+        Ok(states)
+    }
+
+    fn load_backstage_states(
+        &self,
+    ) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, ExecutionError> {
+        let mut states = BTreeMap::new();
+        for part in &self.parts {
+            let path = self.dirs[&part.name].part_state_dir.join("stage");
+            if !path.is_file() {
+                continue;
+            }
+            let yaml = fs::read_to_string(path).map_err(io_err)?;
+            let Some(StepStateData::Stage(state)) =
+                crate::state_manager::parse_state(Step::Stage, &yaml)?
+            else {
+                continue;
+            };
+            states.insert(
+                part.name.clone(),
+                (
+                    state.backstage_files.into_iter().collect(),
+                    state.backstage_directories.into_iter().collect(),
+                ),
+            );
+        }
+        Ok(states)
+    }
+
+    fn load_overlay_migration_state(
+        &self,
+        _part: &PartExecutionData,
+        dirs: &PartDirs,
+        step: Step,
+        partition: &str,
+    ) -> Result<Option<crate::migration::MigrationContentsData>, ExecutionError> {
+        let filename = match step {
+            Step::Stage => "stage_overlay",
+            Step::Prime => "prime_overlay",
+            _ => return Ok(None),
+        };
+        let path = dirs.overlay_dirs[partition].join(filename);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let yaml = fs::read_to_string(path).map_err(io_err)?;
+        let Some(state) = crate::state_manager::parse_state(Step::Stage, &yaml)? else {
+            return Ok(None);
+        };
+        let base = state.base();
+        Ok(Some(crate::migration::MigrationContentsData {
+            partition: base.partition.clone(),
+            files: base.files.iter().cloned().collect(),
+            directories: base.directories.iter().cloned().collect(),
+            partitions_contents: base
+                .partitions_contents
+                .iter()
+                .map(|(partition, contents)| {
+                    (
+                        partition.clone(),
+                        (
+                            contents.files.iter().cloned().collect(),
+                            contents.directories.iter().cloned().collect(),
+                        ),
+                    )
+                })
+                .collect(),
+        }))
     }
 
     /// One step's clean, mirroring PartHandler.clean_step's handlers.
@@ -198,34 +421,119 @@ impl<'a> Executor<'a> {
         part: &PartExecutionData,
         dirs: &PartDirs,
         step: Step,
-    ) -> Result<(), PartsError> {
+    ) -> Result<(), ExecutionError> {
         match step {
             Step::Pull => {
-                remove_entry(&dirs.part_packages_dir);
-                remove_entry(&dirs.part_snaps_dir);
-                remove_entry(&dirs.part_src_dir);
+                remove_entry(&dirs.part_packages_dir)?;
+                remove_entry(&dirs.part_snaps_dir)?;
+                remove_entry(&dirs.part_src_dir)?;
             }
             Step::Build => {
-                remove_entry(&dirs.part_build_dir);
+                remove_entry(&dirs.part_build_dir)?;
                 for d in dirs.part_install_dirs.values() {
-                    remove_entry(d);
+                    remove_entry(d)?;
                 }
-                remove_entry(&dirs.part_export_dir);
+                remove_entry(&dirs.part_export_dir)?;
             }
-            Step::Stage | Step::Prime => {
-                // Shared-dir cleaning needs cross-part state loading;
-                // handled via migration helpers when states are wired.
+            Step::Stage => {
+                let part_states = self.load_part_migration_states(Step::Stage)?;
+                for (partition, shared_dir) in &dirs.stage_dirs {
+                    let overlay_state =
+                        self.load_overlay_migration_state(part, dirs, Step::Stage, partition)?;
+                    crate::migration::clean_shared_area(
+                        &part.name,
+                        shared_dir,
+                        &part_states,
+                        overlay_state.as_ref(),
+                        Some(partition),
+                    );
+                    if part.has_overlay
+                        && self
+                            .parts
+                            .iter()
+                            .filter(|candidate| {
+                                (candidate.has_overlay || candidate.organizes_to_overlay)
+                                    && self.dirs[&candidate.name]
+                                        .part_state_dir
+                                        .join(step.state_file_name())
+                                        .is_file()
+                            })
+                            .count()
+                            == 1
+                    {
+                        crate::migration::clean_shared_overlay(
+                            shared_dir,
+                            &part_states,
+                            overlay_state.as_ref(),
+                            Some(partition),
+                        );
+                        remove_state_file(&dirs.overlay_dirs[partition].join("stage_overlay"))?;
+                    }
+                }
+                let backstage_states = self.load_backstage_states()?;
+                crate::migration::clean_backstage(
+                    &part.name,
+                    &dirs.backstage_dir,
+                    &backstage_states,
+                );
+            }
+            Step::Prime => {
+                let part_states = self.load_part_migration_states(Step::Prime)?;
+                for (partition, shared_dir) in &dirs.prime_dirs {
+                    let overlay_state =
+                        self.load_overlay_migration_state(part, dirs, Step::Prime, partition)?;
+                    crate::migration::clean_shared_area(
+                        &part.name,
+                        shared_dir,
+                        &part_states,
+                        overlay_state.as_ref(),
+                        Some(partition),
+                    );
+                    if part.has_overlay
+                        && self
+                            .parts
+                            .iter()
+                            .filter(|candidate| {
+                                (candidate.has_overlay || candidate.organizes_to_overlay)
+                                    && self.dirs[&candidate.name]
+                                        .part_state_dir
+                                        .join(step.state_file_name())
+                                        .is_file()
+                            })
+                            .count()
+                            == 1
+                    {
+                        crate::migration::clean_shared_overlay(
+                            shared_dir,
+                            &part_states,
+                            overlay_state.as_ref(),
+                            Some(partition),
+                        );
+                        remove_state_file(&dirs.overlay_dirs[partition].join("prime_overlay"))?;
+                    }
+                }
             }
             Step::Overlay => {
                 for d in dirs.part_layer_dirs.values() {
-                    remove_entry(d);
+                    remove_entry(d)?;
                 }
                 remove_state_file(&dirs.part_state_dir.join("layer_hash"))?;
+                self.backend.clean_overlay_package_cache(&part.name)?;
             }
         }
         remove_state_file(&dirs.part_state_dir.join(step.state_file_name()))?;
         let _ = part;
         Ok(())
+    }
+
+    /// Set whether partition-aware organize and collision semantics are enabled.
+    pub fn set_partitions_enabled(&mut self, enabled: bool) {
+        self.partitions_enabled = enabled;
+    }
+
+    /// Set the project's canonical partition list.
+    pub fn set_partitions(&mut self, partitions: Vec<String>) {
+        self.partitions = partitions;
     }
 
     pub fn dirs(&self, name: &str) -> Option<&PartDirs> {
@@ -234,14 +542,20 @@ impl<'a> Executor<'a> {
 
     /// Execute a list of actions. Mirrors `Executor.execute` +
     /// `_run_action`.
-    pub fn execute(&self, actions: &[Action]) -> Result<(), PartsError> {
+    pub fn execute(&self, actions: &[Action]) -> Result<(), ExecutionError> {
         for action in actions {
             self.run_action(action)?;
         }
         Ok(())
     }
 
-    fn run_action(&self, action: &Action) -> Result<(), PartsError> {
+    fn run_action(&self, action: &Action) -> Result<(), ExecutionError> {
+        if self.part(&action.part_name).is_none() {
+            return Err(PartsError::InvalidPartName {
+                part_name: action.part_name.clone(),
+            }
+            .into());
+        }
         if action.action_type == ActionType::Skip {
             // Python updates project variables from the previous run's
             // project_vars when skipping.
@@ -283,12 +597,20 @@ impl<'a> Executor<'a> {
             // step body (via the backend).
             ActionType::Reapply => {
                 if action.step == Step::Overlay && self.overlay_enabled {
-                    self.backend.reapply_overlay(&action.part_name)
+                    let part = self
+                        .part(&action.part_name)
+                        .ok_or_else(|| invalid_action("unknown part"))?;
+                    let dirs = self.dirs(&action.part_name).expect("dirs");
+                    let step_info = self.backend.new_step_info(&action.part_name, action.step)?;
+                    for layer_dir in dirs.part_layer_dirs.values() {
+                        remove_entry(layer_dir)?;
+                    }
+                    self.run_overlay(part, dirs, &step_info).map(|_| ())
                 } else {
                     let step_name = action.step.name().to_lowercase();
                     Err(invalid_action(&format!(
-                        "cannot reapply step '{step_name}' of {:?}",
-                        action.part_name
+                        "cannot reapply step '{step_name}' of '{part_name}'",
+                        part_name = action.part_name
                     )))
                 }
             }
@@ -297,7 +619,7 @@ impl<'a> Executor<'a> {
     }
 
     /// Mirrors PartHandler.clean_step for [step, *next_steps].
-    fn clean_part(&self, part_name: &str, step: Step) -> Result<(), PartsError> {
+    fn clean_part(&self, part_name: &str, step: Step) -> Result<(), ExecutionError> {
         let Some(part) = self.part(part_name) else {
             return Ok(());
         };
@@ -306,37 +628,12 @@ impl<'a> Executor<'a> {
             .into_iter()
             .chain(step.next_steps(self.overlay_enabled))
         {
-            match clean_step {
-                Step::Pull => {
-                    remove_entry(&dirs.part_packages_dir);
-                    remove_entry(&dirs.part_snaps_dir);
-                    remove_entry(&dirs.part_src_dir);
-                }
-                Step::Build => {
-                    remove_entry(&dirs.part_build_dir);
-                    for d in dirs.part_install_dirs.values() {
-                        remove_entry(d);
-                    }
-                    remove_entry(&dirs.part_export_dir);
-                }
-                Step::Stage => {
-                    for d in dirs.stage_dirs.values() {
-                        let _ = d;
-                    }
-                    // shared-dir cleaning requires cross-part state; the
-                    // migration helpers cover it when states load (bridge).
-                }
-                Step::Prime => {}
-                Step::Overlay => {}
-            }
-            let state_file = dirs.part_state_dir.join(clean_step.state_file_name());
-            remove_state_file(&state_file)?;
+            self.clean_step(part, dirs, clean_step)?;
         }
-        let _ = part;
         Ok(())
     }
 
-    fn run_step(&self, action: &Action, update: bool) -> Result<(), PartsError> {
+    fn run_step(&self, action: &Action, update: bool) -> Result<(), ExecutionError> {
         let part = self
             .part(&action.part_name)
             .ok_or_else(|| invalid_action("unknown part"))?;
@@ -344,63 +641,95 @@ impl<'a> Executor<'a> {
             .dirs(&action.part_name)
             .expect("dirs constructed for every part");
 
-        self.make_dirs(part, dirs);
-        self.backend.run_pre_step(&action.part_name, action.step)?;
+        let step_info = self.backend.new_step_info(&action.part_name, action.step)?;
+        if action.step == Step::Build {
+            self.backend
+                .set_action_properties(&action.part_name, &action.properties)?;
+        }
+        self.backend.run_pre_step(&step_info)?;
 
         match action.step {
-            Step::Pull => self.run_pull(part, dirs),
-            Step::Build => self.run_build(part, dirs, update),
-            Step::Stage => self.run_stage(part, dirs),
-            Step::Prime => self.run_prime(part, dirs),
-            Step::Overlay => Ok(()), // phase 4b
+            Step::Pull => self.run_pull(part, dirs, &step_info),
+            Step::Build => self.run_build(part, dirs, update, &step_info),
+            Step::Stage => self.run_stage(part, dirs, &step_info),
+            Step::Prime => self.run_prime(part, dirs, &step_info),
+            Step::Overlay => self
+                .run_overlay(part, dirs, &step_info)
+                .and_then(|state| write_state(dirs, &state)),
         }?;
 
-        self.backend.run_post_step(&action.part_name, action.step)
+        self.backend
+            .attach_step_state(&step_info, &action.part_name, action.step)?;
+        self.backend.run_post_step(&step_info)
     }
 
-    fn run_update(&self, action: &Action) -> Result<(), PartsError> {
+    fn run_update(&self, action: &Action) -> Result<(), ExecutionError> {
         let part = self
             .part(&action.part_name)
             .ok_or_else(|| invalid_action("unknown part"))?;
         let dirs = self.dirs(&action.part_name).expect("dirs");
 
-        self.backend.run_pre_step(&action.part_name, action.step)?;
+        if action.step != Step::Pull && action.step != Step::Overlay && action.step != Step::Build {
+            let step_name = action.step.name().to_lowercase();
+            return Err(invalid_action(&format!(
+                "cannot update step '{step_name}' of '{part_name}'",
+                part_name = part.name
+            )));
+        }
+        if action.step == Step::Build {
+            self.backend.set_action_properties(
+                &part.name,
+                &ActionProperties {
+                    changed_files: action.properties.changed_files.clone(),
+                    changed_dirs: action.properties.changed_dirs.clone(),
+                },
+            )?;
+        }
+        let step_info = self.backend.new_step_info(&action.part_name, action.step)?;
+        self.backend.run_pre_step(&step_info)?;
         match action.step {
             Step::Pull => {
-                self.update_pull(part, dirs)?;
-                self.update_pull_state(dirs, action)?;
+                self.update_pull(part, dirs, &step_info)?;
+                self.update_pull_state(part, dirs, action)?;
+            }
+            Step::Overlay => {
+                let state_file = dirs.part_state_dir.join(action.step.state_file_name());
+                bump_state_file(&state_file)?;
             }
             Step::Build => {
-                self.backend.set_action_properties(
-                    &part.name,
-                    &ActionProperties {
-                        changed_files: action.properties.changed_files.clone(),
-                        changed_dirs: action.properties.changed_dirs.clone(),
-                    },
-                )?;
-                self.update_build(part, dirs)?;
+                self.update_build(part, dirs, &step_info)?;
                 let state_file = dirs.part_state_dir.join(action.step.state_file_name());
                 bump_state_file(&state_file)?;
             }
             _ => {
                 let step_name = action.step.name().to_lowercase();
                 return Err(invalid_action(&format!(
-                    "cannot update step {step_name:?} of {:?}",
-                    part.name
+                    "cannot update step '{step_name}' of '{part_name}'",
+                    part_name = part.name
                 )));
             }
         }
-        self.backend.run_post_step(&action.part_name, action.step)
+        self.backend.run_post_step(&step_info)
     }
 
-    fn update_pull(&self, part: &PartExecutionData, dirs: &PartDirs) -> Result<(), PartsError> {
-        self.make_dirs(part, dirs);
-        if part.properties.contains_key("override-pull") {
+    fn update_pull(
+        &self,
+        part: &PartExecutionData,
+        dirs: &PartDirs,
+        step_info: &pyo3::Py<pyo3::PyAny>,
+    ) -> Result<(), ExecutionError> {
+        self.make_dirs(part, dirs)?;
+        if part
+            .properties
+            .get("override-pull")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|script| !script.is_empty())
+        {
             // The scriptlet runs via the backend instead of the source
             // update.
             if let Some(scriptlet) = self.backend.get_scriptlet(&part.name, Step::Pull)? {
                 return self.backend.run_scriptlet(
-                    &part.name,
+                    step_info,
                     &scriptlet,
                     "override-pull",
                     &dirs.part_src_dir,
@@ -411,59 +740,78 @@ impl<'a> Executor<'a> {
         self.backend.source_update(&part.name, &state_file)
     }
 
-    fn update_pull_state(&self, dirs: &PartDirs, action: &Action) -> Result<(), PartsError> {
+    fn update_pull_state(
+        &self,
+        part: &PartExecutionData,
+        dirs: &PartDirs,
+        action: &Action,
+    ) -> Result<(), ExecutionError> {
         let state_file = dirs.part_state_dir.join(Step::Pull.state_file_name());
-        let yaml = fs::read_to_string(state_file).map_err(io_err)?;
-        let Some(StepStateData::Pull(mut state)) =
-            crate::state_manager::parse_state(Step::Pull, &yaml)?
-        else {
-            return Err(invalid_action("cannot update pull without pull state"));
+        let mut state = match fs::read_to_string(state_file) {
+            Ok(yaml) => {
+                let Some(StepStateData::Pull(state)) =
+                    crate::state_manager::parse_state(Step::Pull, &yaml)?
+                else {
+                    return Err(invalid_action("cannot update pull without pull state"));
+                };
+                state
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::states::PullState {
+                    base: self.base_state(part, None)?,
+                    assets: Default::default(),
+                    outdated_dirs: None,
+                    outdated_files: None,
+                }
+            }
+            Err(error) => return Err(io_err(error)),
         };
         state.outdated_files = action.properties.changed_files.clone();
         state.outdated_dirs = action.properties.changed_dirs.clone();
         write_state(dirs, &StepStateData::Pull(state))
     }
 
-    fn update_build(&self, part: &PartExecutionData, dirs: &PartDirs) -> Result<(), PartsError> {
+    fn update_build(
+        &self,
+        part: &PartExecutionData,
+        dirs: &PartDirs,
+        step_info: &pyo3::Py<pyo3::PyAny>,
+    ) -> Result<(), ExecutionError> {
+        let state_file = dirs.part_state_dir.join(Step::Build.state_file_name());
+        self.backend.update_build_source(&part.name, &state_file)?;
         if let Some(install_dir) = dirs.default_install_dir() {
-            remove_entry(install_dir);
+            remove_entry(install_dir)?;
         }
-        self.run_build(part, dirs, true)
+        self.run_build(part, dirs, true, step_info)
     }
 
-    fn make_dirs(&self, part: &PartExecutionData, dirs: &PartDirs) {
-        // Mirrors _make_dirs: all part directories.
-        let create = |path: &Path| {
-            let _ = fs::create_dir_all(path);
-        };
-        create(&dirs.part_src_dir);
-        create(&dirs.part_build_dir);
-        create(&dirs.part_export_dir);
-        for d in dirs.part_install_dirs.values() {
-            create(d);
+    fn make_dirs(&self, part: &PartExecutionData, dirs: &PartDirs) -> Result<(), ExecutionError> {
+        self.backend.make_dirs(&part.name)?;
+        for path in [
+            &dirs.part_src_dir,
+            &dirs.part_build_dir,
+            &dirs.part_export_dir,
+            &dirs.part_state_dir,
+            &dirs.part_run_dir,
+            &dirs.backstage_dir,
+        ]
+        .into_iter()
+        .chain(dirs.part_install_dirs.values())
+        .chain(dirs.part_layer_dirs.values())
+        .chain(dirs.stage_dirs.values())
+        .chain(dirs.prime_dirs.values())
+        .chain(dirs.overlay_dirs.values())
+        {
+            fs::create_dir_all(path).map_err(io_err)?;
         }
-        for d in dirs.part_layer_dirs.values() {
-            create(d);
-        }
-        create(&dirs.part_state_dir);
-        create(&dirs.part_run_dir);
-        for d in dirs.stage_dirs.values() {
-            create(d);
-        }
-        for d in dirs.prime_dirs.values() {
-            create(d);
-        }
-        for d in dirs.overlay_dirs.values() {
-            create(d);
-        }
-        let _ = part;
+        Ok(())
     }
 
     fn base_state(
         &self,
         part: &PartExecutionData,
         partition: Option<String>,
-    ) -> Result<MigrationState, PartsError> {
+    ) -> Result<MigrationState, ExecutionError> {
         Ok(MigrationState {
             partition,
             files: vec![],
@@ -510,9 +858,14 @@ impl<'a> Executor<'a> {
     // Built-in step bodies
     // ------------------------------------------------------------------
 
-    fn run_pull(&self, part: &PartExecutionData, dirs: &PartDirs) -> Result<(), PartsError> {
-        remove_entry(&dirs.part_src_dir);
-        self.make_dirs(part, dirs);
+    fn run_pull(
+        &self,
+        part: &PartExecutionData,
+        dirs: &PartDirs,
+        step_info: &pyo3::Py<pyo3::PyAny>,
+    ) -> Result<(), ExecutionError> {
+        remove_entry(&dirs.part_src_dir)?;
+        self.make_dirs(part, dirs)?;
 
         let fetched_packages = self.backend.fetch_stage_packages(&part.name)?;
         let fetched_snaps = self.backend.fetch_stage_snaps(&part.name)?;
@@ -521,13 +874,24 @@ impl<'a> Executor<'a> {
         match self.backend.get_scriptlet(&part.name, Step::Pull)? {
             Some(scriptlet) => {
                 self.backend.run_scriptlet(
-                    &part.name,
+                    step_info,
                     &scriptlet,
                     "override-pull",
                     &dirs.part_src_dir,
                 )?;
             }
-            None => self.backend.source_pull(&part.name)?,
+            None => {
+                self.backend.source_pull(&part.name)?;
+                let commands = self.backend.get_pull_commands(&part.name)?;
+                if !commands.is_empty() {
+                    self.backend.run_scriptlet(
+                        step_info,
+                        &commands.join("\n"),
+                        "pull",
+                        &part.part_src_subdir,
+                    )?;
+                }
+            }
         }
 
         let mut assets = serde_json::Map::new();
@@ -549,42 +913,309 @@ impl<'a> Executor<'a> {
         write_state(dirs, &state)
     }
 
+    pub fn run_default_step_body(
+        &self,
+        part_name: &str,
+        step: Step,
+        update: bool,
+    ) -> Result<ChrootResult, ExecutionError> {
+        let part = self
+            .part(part_name)
+            .ok_or_else(|| invalid_action("unknown part"))?;
+        let dirs = self
+            .dirs(part_name)
+            .expect("dirs constructed for every part");
+        match step {
+            Step::Build => {
+                let organize_map: BTreeMap<String, String> = part.organize_files.clone();
+                let mut install_dir_map: BTreeMap<String, PathBuf> = dirs.part_install_dirs.clone();
+                install_dir_map.insert("build".to_string(), dirs.part_build_dir.clone());
+                install_dir_map.insert("overlay".to_string(), self.backend.overlay_mount_dir()?);
+                if !organize_map.is_empty() {
+                    crate::organize::organize_files(
+                        part_name,
+                        &organize_map,
+                        &install_dir_map,
+                        update,
+                        &part.default_partition,
+                        self.partitions_enabled,
+                    )?;
+                }
+                Ok((BTreeMap::new(), None))
+            }
+            Step::Stage => Ok((
+                self.migrate_stage(part, dirs)?,
+                Some(self.migrate_backstage(part, dirs)?),
+            )),
+            Step::Prime => Ok((self.migrate_prime(part, dirs)?, None)),
+            _ => Err(invalid_action("invalid default step")),
+        }
+    }
+
+    /// Execute one overlay or sliced-build body inside an existing chroot.
+    pub fn run_chroot_body(
+        &self,
+        part_name: &str,
+        step: Step,
+        step_info: &pyo3::Py<pyo3::PyAny>,
+    ) -> Result<ChrootResult, ExecutionError> {
+        let _part = self
+            .part(part_name)
+            .ok_or_else(|| invalid_action("unknown part"))?;
+        let dirs = self
+            .dirs(part_name)
+            .expect("dirs constructed for every part");
+        match step {
+            Step::Overlay => {
+                match self.backend.get_scriptlet(part_name, Step::Overlay)? {
+                    Some(scriptlet) => self.backend.run_chroot_scriptlet(
+                        step_info,
+                        &scriptlet,
+                        "override-overlay",
+                        Path::new("/"),
+                    )?,
+                    None => {
+                        let commands = self.backend.get_overlay_chroot_commands(part_name)?;
+                        if !commands.is_empty() {
+                            self.backend.run_chroot_scriptlet(
+                                step_info,
+                                &commands.join("\n"),
+                                "overlay",
+                                Path::new("/"),
+                            )?;
+                        }
+                    }
+                }
+                Ok((BTreeMap::new(), None))
+            }
+            Step::Build => {
+                match self.backend.get_scriptlet(part_name, Step::Build)? {
+                    Some(scriptlet) => self.backend.run_chroot_scriptlet(
+                        step_info,
+                        &scriptlet,
+                        "override-build",
+                        &dirs.part_build_dir,
+                    )?,
+                    None => self.backend.run_chroot_scriptlet(
+                        step_info,
+                        "craftctl default",
+                        "build",
+                        &dirs.part_build_dir,
+                    )?,
+                }
+                Ok((BTreeMap::new(), None))
+            }
+            _ => Err(invalid_action("invalid chroot step")),
+        }
+    }
+
+    fn run_chroot(
+        &self,
+        part: &PartExecutionData,
+        step_info: &pyo3::Py<pyo3::PyAny>,
+        step: Step,
+    ) -> Result<ChrootResult, ExecutionError> {
+        let operation = crate::execution_bridge::RustChrootOperation::from_executor(
+            self, &part.name, step, step_info,
+        );
+        let operation = Python::attach(|py| Py::new(py, operation).map(|value| value.into_any()))?;
+        if step == Step::Build && !spec_list(&part.properties, &["build-slices"]).is_empty() {
+            let result = self.backend.run_build_slices_step(&part.name, &operation)?;
+            return Ok(crate::execution_bridge::step_contents_from_py(&result)?);
+        }
+        let context = self.backend.enter_chroot_mount(&part.name)?;
+        let result = (|| self.backend.run_chroot_step(&context, &operation))();
+        let exit_result = self.backend.exit_mount(&context);
+        let result = result?;
+        exit_result?;
+        Ok(crate::execution_bridge::step_contents_from_py(&result)?)
+    }
+
+    fn run_overlay(
+        &self,
+        part: &PartExecutionData,
+        dirs: &PartDirs,
+        step_info: &pyo3::Py<pyo3::PyAny>,
+    ) -> Result<StepStateData, ExecutionError> {
+        self.make_dirs(part, dirs)?;
+        self.backend.fetch_overlay_packages(&part.name)?;
+        if part.has_overlay {
+            self.backend.install_overlay_packages(&part.name)?;
+        }
+        let migrated = if part.has_overlay {
+            let use_chroot = Python::attach(|py| self.backend.backend_object(py).is_some())
+                && (self.backend.plugin_uses_overlay(&part.name)?
+                    || part
+                        .properties
+                        .get("override-overlay")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|script| !script.is_empty()));
+            if use_chroot {
+                self.run_chroot(part, step_info, Step::Overlay)?;
+                self.migrate_overlay(part, dirs)?
+            } else {
+                let mount = self.backend.enter_layer_mount(&part.name)?;
+                let result = (|| {
+                    match self.backend.get_scriptlet(&part.name, Step::Overlay)? {
+                        Some(scriptlet) => self.backend.run_scriptlet(
+                            step_info,
+                            &scriptlet,
+                            "overlay-script",
+                            &dirs.part_layer_dirs[&part.default_partition],
+                        )?,
+                        None => {
+                            let commands = self.backend.get_overlay_chroot_commands(&part.name)?;
+                            if !commands.is_empty() {
+                                self.backend.run_scriptlet(
+                                    step_info,
+                                    &commands.join("\n"),
+                                    "overlay",
+                                    &dirs.part_layer_dirs[&part.default_partition],
+                                )?;
+                            }
+                        }
+                    }
+                    Ok::<(), ExecutionError>(())
+                })();
+                let exit_result = self.backend.exit_mount(&mount);
+                result?;
+                exit_result?;
+                self.migrate_overlay(part, dirs)?
+            }
+        } else {
+            BTreeMap::new()
+        };
+        let hash = self.overlay_hash_for(&part.name);
+        let digest = (0..hash.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hash[index..index + 2], 16).unwrap_or(0))
+            .collect::<Vec<_>>();
+        crate::sequencer::save_layer_hash(&part.name, &dirs.part_state_dir, &digest)
+            .map_err(io_err)?;
+        let (files, directories) = migrated
+            .get(&part.default_partition)
+            .cloned()
+            .unwrap_or_default();
+        let mut base = self.base_state(part, None)?;
+        base.files = files.into_iter().collect();
+        base.directories = directories.into_iter().collect();
+        base.partitions_contents =
+            non_default_contents(&migrated, &part.partitions, &part.default_partition);
+        Ok(StepStateData::Overlay(crate::states::OverlayState { base }))
+    }
+
+    fn migrate_overlay(
+        &self,
+        part: &PartExecutionData,
+        dirs: &PartDirs,
+    ) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, ExecutionError> {
+        let fileset = part_fileset(part, "overlay")?;
+        for (partition, layer_dir) in &dirs.part_layer_dirs {
+            let (files, directories) = crate::filesets::migratable_filesets(
+                &fileset,
+                layer_dir,
+                &part.default_partition,
+                partition,
+            )
+            .map_err(|message| PartsError::Fileset {
+                name: "overlay".to_string(),
+                message,
+            })?;
+            apply_file_filter(&files, &directories, layer_dir)?;
+        }
+        Ok(BTreeMap::new())
+    }
+
+    fn overlay_hash_for(&self, part_name: &str) -> String {
+        let mut previous = self.base_layer_hash.clone();
+        for part in &self.parts {
+            previous = Some(crate::sequencer::compute_layer_hash(
+                &overlay_params(part),
+                previous.as_deref(),
+            ));
+            if part.name == part_name {
+                break;
+            }
+        }
+        previous
+            .unwrap_or_default()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     fn run_build(
         &self,
         part: &PartExecutionData,
         dirs: &PartDirs,
         update: bool,
-    ) -> Result<(), PartsError> {
-        self.make_dirs(part, dirs);
+        step_info: &pyo3::Py<pyo3::PyAny>,
+    ) -> Result<(), ExecutionError> {
+        self.backend.set_build_update(update)?;
+        self.make_dirs(part, dirs)?;
         self.backend.unpack_stage_packages(&part.name)?;
+        self.backend.unpack_stage_snaps(&part.name)?;
 
-        if !update {
+        if !update && !self.backend.get_out_of_source_build(&part.name)? {
             // copy source tree to build dir (mirrors copytree symlinks=True)
-            remove_entry(&dirs.part_build_dir);
+            remove_entry(&dirs.part_build_dir)?;
             copy_tree_symlinks(&dirs.part_src_dir, &dirs.part_build_dir)?;
         }
 
-        // Build commands execute through the backend (script/commands
-        // running is a Python/plugin concern).
-        let commands = self.backend.get_build_commands(&part.name)?;
-        let build_env = self.backend.get_build_environment(&part.name)?;
-        let _ = (commands, build_env); // executed in phase 4b via scriptlet machinery
+        let needs_overlay = part.organizes_to_overlay || self.overlay_viewers.contains(&part.name);
+        let mount = if needs_overlay {
+            Some(self.backend.enter_layer_mount(&part.name)?)
+        } else {
+            None
+        };
+        let execution_result = (|| {
+            let chroot_build = !spec_list(&part.properties, &["build-slices"]).is_empty()
+                && Python::attach(|py| self.backend.backend_object(py).is_some());
+            if chroot_build {
+                self.run_chroot(part, step_info, Step::Build)?;
+            } else {
+                match self.backend.get_scriptlet(&part.name, Step::Build)? {
+                    Some(scriptlet) => self.backend.run_scriptlet(
+                        step_info,
+                        &scriptlet,
+                        "override-build",
+                        &dirs.part_build_dir,
+                    )?,
+                    None => {
+                        let commands = self.backend.get_build_commands(&part.name)?;
+                        self.backend.run_scriptlet(
+                            step_info,
+                            &commands.join("\n"),
+                            "build",
+                            &part.part_build_subdir,
+                        )?;
+                    }
+                }
+            }
 
-        // PRE_ORGANIZE callbacks + organize.
-        self.backend.run_step_callback(&part.name, Step::Build)?;
-        let mut organize_map: BTreeMap<String, String> = part.organize_files.clone();
-        organize_map.retain(|k, _| !k.is_empty());
-        let mut install_dir_map: BTreeMap<String, PathBuf> = dirs.part_install_dirs.clone();
-        install_dir_map.insert("build".to_string(), dirs.part_build_dir.clone());
-        if !organize_map.is_empty() {
-            crate::organize::organize_files(
-                &part.name,
-                &organize_map,
-                &install_dir_map,
-                update,
-                &part.default_partition,
-                false,
-            )?;
+            self.backend.run_step_callback(step_info)?;
+            let organize_map: BTreeMap<String, String> = part.organize_files.clone();
+            let mut install_dir_map: BTreeMap<String, PathBuf> = dirs.part_install_dirs.clone();
+            install_dir_map.insert("build".to_string(), dirs.part_build_dir.clone());
+            install_dir_map.insert("overlay".to_string(), self.backend.overlay_mount_dir()?);
+            if !organize_map.is_empty() {
+                crate::organize::organize_files(
+                    &part.name,
+                    &organize_map,
+                    &install_dir_map,
+                    update,
+                    &part.default_partition,
+                    self.partitions_enabled,
+                )?;
+            }
+            Ok::<(), ExecutionError>(())
+        })();
+        if let Some(mount) = mount {
+            let exit_result = self.backend.exit_mount(&mount);
+            execution_result?;
+            exit_result?;
+        } else {
+            execution_result?;
         }
 
         // Build state.
@@ -624,31 +1255,222 @@ impl<'a> Executor<'a> {
             assets,
             overlay_hash: Some(self.overlay_hash()),
         });
-        if update {
+        let state_file = dirs.part_state_dir.join(Step::Build.state_file_name());
+        if update && state_file.exists() {
             Ok(())
         } else {
             write_state(dirs, &state)
         }
     }
 
-    fn run_stage(&self, part: &PartExecutionData, dirs: &PartDirs) -> Result<(), PartsError> {
-        self.make_dirs(part, dirs);
-        let migrated = self.migrate_stage(part, dirs)?;
-        let backstage = self.migrate_backstage(part, dirs)?;
+    fn run_stage(
+        &self,
+        part: &PartExecutionData,
+        dirs: &PartDirs,
+        step_info: &pyo3::Py<pyo3::PyAny>,
+    ) -> Result<(), ExecutionError> {
+        self.make_dirs(part, dirs)?;
+        self.migrate_overlay_files_to_stage(part, dirs)?;
+        let (migrated, backstage) = match self.backend.get_scriptlet(&part.name, Step::Stage)? {
+            Some(scriptlet) => {
+                self.backend.run_scriptlet(
+                    step_info,
+                    &scriptlet,
+                    "override-stage",
+                    &dirs.stage_dirs[&part.default_partition],
+                )?;
+                if let Some((migrated, backstage)) =
+                    self.backend.consume_default_step(&part.name, Step::Stage)?
+                {
+                    (migrated, backstage.unwrap_or_default())
+                } else {
+                    (BTreeMap::new(), (BTreeSet::new(), BTreeSet::new()))
+                }
+            }
+            None => {
+                let migrated = self.migrate_stage(part, dirs)?;
+                let backstage = self.migrate_backstage(part, dirs)?;
+                (migrated, backstage)
+            }
+        };
         self.write_stage_state(part, dirs, &migrated, backstage)
     }
 
-    fn run_prime(&self, part: &PartExecutionData, dirs: &PartDirs) -> Result<(), PartsError> {
-        self.make_dirs(part, dirs);
-        let migrated = self.migrate_prime(part, dirs)?;
+    fn run_prime(
+        &self,
+        part: &PartExecutionData,
+        dirs: &PartDirs,
+        step_info: &pyo3::Py<pyo3::PyAny>,
+    ) -> Result<(), ExecutionError> {
+        self.make_dirs(part, dirs)?;
+        self.migrate_overlay_files_to_prime(part, dirs)?;
+        let migrated = match self.backend.get_scriptlet(&part.name, Step::Prime)? {
+            Some(scriptlet) => {
+                self.backend.run_scriptlet(
+                    step_info,
+                    &scriptlet,
+                    "override-prime",
+                    &dirs.prime_dirs[&part.default_partition],
+                )?;
+                if let Some((migrated, _)) =
+                    self.backend.consume_default_step(&part.name, Step::Prime)?
+                {
+                    migrated
+                } else {
+                    BTreeMap::new()
+                }
+            }
+            None => self.migrate_prime(part, dirs)?,
+        };
         self.write_prime_state(part, dirs, &migrated)
+    }
+
+    fn migrate_overlay_files_to_stage(
+        &self,
+        part: &PartExecutionData,
+        dirs: &PartDirs,
+    ) -> Result<(), ExecutionError> {
+        if !part.has_overlay && !part.organizes_to_overlay {
+            return Ok(());
+        }
+        let overlay_parts: Vec<&PartExecutionData> = self
+            .parts
+            .iter()
+            .filter(|candidate| candidate.has_overlay || candidate.organizes_to_overlay)
+            .collect();
+        let mut consolidated: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
+            BTreeMap::new();
+        for partition in dirs.part_layer_dirs.keys() {
+            let state_path = dirs.overlay_dirs[partition].join("stage_overlay");
+            if state_path.exists() {
+                continue;
+            }
+            let filesystem_mount = self.backend.default_filesystem_mount()?;
+            let mut squasher = crate::migration::Squasher::new(
+                partition,
+                Some(&part.default_partition),
+                Some(filesystem_mount),
+            );
+            for overlay_part in overlay_parts.iter().rev() {
+                let overlay_dirs = &self.dirs[&overlay_part.name];
+                squasher.migrate(
+                    &overlay_dirs.part_layer_dirs[partition],
+                    &overlay_dirs.stage_dirs,
+                )?;
+            }
+            for (destination, migrated) in squasher.migrated_files {
+                consolidated
+                    .entry(destination)
+                    .or_default()
+                    .0
+                    .extend(migrated.into_values());
+            }
+            for (destination, migrated) in squasher.migrated_directories {
+                consolidated
+                    .entry(destination)
+                    .or_default()
+                    .1
+                    .extend(migrated.into_values());
+            }
+        }
+        for (partition, (files, directories)) in consolidated {
+            let state_path = dirs.overlay_dirs[&partition].join("stage_overlay");
+            if state_path.exists() {
+                continue;
+            }
+            let state = StepStateData::Stage(crate::states::StageState {
+                base: MigrationState {
+                    partition: Some(partition.clone()),
+                    files: files.into_iter().collect(),
+                    directories: directories.into_iter().collect(),
+                    ..Default::default()
+                },
+                backstage_files: vec![],
+                backstage_directories: vec![],
+                overlay_hash: None,
+            });
+            write_state_file(&state_path, &state)?;
+        }
+        Ok(())
+    }
+
+    fn migrate_overlay_files_to_prime(
+        &self,
+        part: &PartExecutionData,
+        dirs: &PartDirs,
+    ) -> Result<(), ExecutionError> {
+        if !part.has_overlay && !part.organizes_to_overlay {
+            return Ok(());
+        }
+        for (partition, stage_dir) in &dirs.stage_dirs {
+            let stage_state_path = dirs.overlay_dirs[partition].join("stage_overlay");
+            let prime_state_path = dirs.overlay_dirs[partition].join("prime_overlay");
+            if !stage_state_path.is_file() || prime_state_path.exists() {
+                continue;
+            }
+            let yaml = fs::read_to_string(stage_state_path).map_err(io_err)?;
+            let Some(StepStateData::Stage(stage_state)) =
+                crate::state_manager::parse_state(Step::Stage, &yaml)?
+            else {
+                continue;
+            };
+            let files: BTreeSet<String> = stage_state.base.files.into_iter().collect();
+            let directories: BTreeSet<String> = stage_state.base.directories.into_iter().collect();
+            let (mut migrated_files, migrated_directories) = crate::migration::migrate_files(
+                &files,
+                &directories,
+                stage_dir,
+                &dirs.prime_dirs[partition],
+                false,
+                false,
+                true,
+                None,
+                &part.permissions,
+            )?;
+            let prime_dir = &dirs.prime_dirs[partition];
+            if partition == &part.default_partition {
+                let base_dir = self.backend.base_layer_dir()?;
+                let whiteouts = crate::migration::filter_dangling_whiteouts(
+                    &mut migrated_files,
+                    &migrated_directories,
+                    base_dir.as_deref(),
+                );
+                for whiteout in whiteouts {
+                    let path = prime_dir.join(whiteout);
+                    if path.exists() {
+                        fs::remove_file(path).map_err(io_err)?;
+                    }
+                }
+            } else {
+                let whiteouts = crate::migration::filter_all_whiteouts(&mut migrated_files);
+                for whiteout in whiteouts {
+                    let path = prime_dir.join(whiteout);
+                    if path.exists() {
+                        fs::remove_file(path).map_err(io_err)?;
+                    }
+                }
+            }
+            let state = StepStateData::Stage(crate::states::StageState {
+                base: MigrationState {
+                    partition: Some(partition.clone()),
+                    files: migrated_files.into_iter().collect(),
+                    directories: migrated_directories.into_iter().collect(),
+                    ..Default::default()
+                },
+                backstage_files: vec![],
+                backstage_directories: vec![],
+                overlay_hash: None,
+            });
+            write_state_file(&prime_state_path, &state)?;
+        }
+        Ok(())
     }
 
     fn migrate_stage(
         &self,
         part: &PartExecutionData,
         dirs: &PartDirs,
-    ) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, PartsError> {
+    ) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, ExecutionError> {
         let fileset = part_fileset(part, "stage")?;
         let mut migrated = BTreeMap::new();
         for (partition, install_dir) in &dirs.part_install_dirs {
@@ -673,6 +1495,10 @@ impl<'a> Executor<'a> {
                 None,
                 &[],
             )?;
+            for file in &contents.0 {
+                self.backend
+                    .fix_pkg_config(&part.name, &dirs.stage_dirs[partition].join(file))?;
+            }
             migrated.insert(partition.clone(), contents);
         }
         Ok(migrated)
@@ -682,7 +1508,7 @@ impl<'a> Executor<'a> {
         &self,
         part: &PartExecutionData,
         dirs: &PartDirs,
-    ) -> Result<(BTreeSet<String>, BTreeSet<String>), PartsError> {
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>), ExecutionError> {
         let fileset =
             crate::filesets::Fileset::new(&["*"], "backstage", &part.default_partition, true)?;
         let (files, directories) = crate::filesets::migratable_filesets(
@@ -706,13 +1532,14 @@ impl<'a> Executor<'a> {
             None,
             &[],
         )
+        .map_err(Into::into)
     }
 
     fn migrate_prime(
         &self,
         part: &PartExecutionData,
         dirs: &PartDirs,
-    ) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, PartsError> {
+    ) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, ExecutionError> {
         let mut fileset = part_fileset(part, "prime")?;
         let wildcard = crate::filesets::normalize_entry("*", &part.default_partition, false, true);
         if fileset.entries() == [wildcard] || fileset.includes().is_empty() {
@@ -744,9 +1571,19 @@ impl<'a> Executor<'a> {
                 false,
                 false,
                 None,
-                &part.permissions,
+                &[],
             )?;
             migrated.insert(partition.clone(), contents);
+        }
+        for (partition, contents) in &migrated {
+            let prime_dir = &dirs.prime_dirs[partition];
+            for relative in contents.0.union(&contents.1) {
+                self.backend.apply_permissions(
+                    &prime_dir.join(relative),
+                    Path::new(relative),
+                    &part.permissions,
+                )?;
+            }
         }
         Ok(migrated)
     }
@@ -757,7 +1594,7 @@ impl<'a> Executor<'a> {
         dirs: &PartDirs,
         migrated: &BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
         backstage: (BTreeSet<String>, BTreeSet<String>),
-    ) -> Result<(), PartsError> {
+    ) -> Result<(), ExecutionError> {
         let (files, directories) = migrated
             .get(&part.default_partition)
             .cloned()
@@ -765,7 +1602,8 @@ impl<'a> Executor<'a> {
         let mut base = self.base_state(part, Some(part.default_partition.clone()))?;
         base.files = files.into_iter().collect();
         base.directories = directories.into_iter().collect();
-        base.partitions_contents = non_default_contents(migrated, &part.default_partition);
+        base.partitions_contents =
+            non_default_contents(migrated, &part.partitions, &part.default_partition);
         let state = StepStateData::Stage(crate::states::StageState {
             base,
             backstage_files: backstage.0.into_iter().collect(),
@@ -780,7 +1618,7 @@ impl<'a> Executor<'a> {
         part: &PartExecutionData,
         dirs: &PartDirs,
         migrated: &BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
-    ) -> Result<(), PartsError> {
+    ) -> Result<(), ExecutionError> {
         let (files, directories) = migrated
             .get(&part.default_partition)
             .cloned()
@@ -789,7 +1627,8 @@ impl<'a> Executor<'a> {
         let mut base = self.base_state(part, Some(part.default_partition.clone()))?;
         base.files = files.into_iter().collect();
         base.directories = directories.into_iter().collect();
-        base.partitions_contents = non_default_contents(migrated, &part.default_partition);
+        base.partitions_contents =
+            non_default_contents(migrated, &part.partitions, &part.default_partition);
         let state = StepStateData::Prime(crate::states::PrimeState {
             base,
             dependency_paths: vec![],
@@ -803,9 +1642,11 @@ impl<'a> Executor<'a> {
         part: &PartExecutionData,
         dirs: &PartDirs,
         files: &BTreeSet<String>,
-    ) -> Result<BTreeSet<String>, PartsError> {
+    ) -> Result<BTreeSet<String>, ExecutionError> {
         let mut packages = BTreeSet::new();
-        if !self.track_stage_packages || spec_list(&part.properties, &["stage-packages"]).is_empty()
+        if !self.track_stage_packages
+            || !self.backend.is_deb_based()?
+            || spec_list(&part.properties, &["stage-packages"]).is_empty()
         {
             return Ok(packages);
         }
@@ -821,6 +1662,52 @@ impl<'a> Executor<'a> {
         }
         Ok(packages)
     }
+}
+
+fn compute_overlay_viewers(parts: &[PartExecutionData]) -> std::collections::HashSet<String> {
+    let nodes: Vec<crate::planner_helpers::PartNode> = parts
+        .iter()
+        .map(|part| crate::planner_helpers::PartNode {
+            name: part.name.clone(),
+            dependencies: spec_list(&part.properties, &["after"]),
+            organizes_to_overlay: part.organizes_to_overlay,
+            has_overlay: part.has_overlay,
+            build_slices: vec![],
+        })
+        .collect();
+    let mut viewers = std::collections::HashSet::new();
+    for part in parts {
+        let current: Vec<String> = viewers.iter().cloned().collect();
+        if crate::planner_helpers::has_overlay_visibility(
+            &crate::planner_helpers::PartNode {
+                name: part.name.clone(),
+                dependencies: spec_list(&part.properties, &["after"]),
+                organizes_to_overlay: part.organizes_to_overlay,
+                has_overlay: part.has_overlay,
+                build_slices: vec![],
+            },
+            &nodes,
+            Some(&current),
+        ) || part.has_overlay
+        {
+            viewers.insert(part.name.clone());
+        }
+    }
+    viewers
+}
+
+fn partition_dirs(work_dir: &Path, partitions: &[String], step: &str) -> Vec<PathBuf> {
+    let default_partition = partitions.first().map(String::as_str).unwrap_or("default");
+    partitions
+        .iter()
+        .map(|partition| {
+            if partition == default_partition {
+                work_dir.join(step)
+            } else {
+                work_dir.join("partitions").join(partition).join(step)
+            }
+        })
+        .collect()
 }
 
 fn dir_map(m: &BTreeMap<String, PathBuf>) -> BTreeMap<String, PathBuf> {
@@ -843,30 +1730,79 @@ fn spec_list(properties: &BTreeMap<String, serde_json::Value>, keys: &[&str]) ->
 fn part_fileset(
     part: &PartExecutionData,
     name: &str,
-) -> Result<crate::filesets::Fileset, PartsError> {
+) -> Result<crate::filesets::Fileset, ExecutionError> {
     let keys: &[&str] = match name {
         "stage" => &["stage", "stage-files"],
+        "overlay" => &["overlay"],
         "prime" => &["prime", "prime-files"],
         _ => return Err(invalid_action("unknown migration fileset")),
     };
     let entries = spec_list(&part.properties, keys);
     let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
-    crate::filesets::Fileset::new(&entries, name, &part.default_partition, true)
+    Ok(crate::filesets::Fileset::new(
+        &entries,
+        name,
+        &part.default_partition,
+        true,
+    )?)
+}
+
+fn apply_file_filter(
+    files: &BTreeSet<String>,
+    directories: &BTreeSet<String>,
+    destination: &Path,
+) -> Result<(), ExecutionError> {
+    for entry in walkdir::WalkDir::new(destination)
+        .min_depth(1)
+        .contents_first(true)
+        .follow_links(false)
+    {
+        let entry = entry.map_err(|error| PartsError::CopyIo {
+            message: error.to_string(),
+        })?;
+        let relative = entry
+            .path()
+            .strip_prefix(destination)
+            .map_err(|error| PartsError::CopyIo {
+                message: error.to_string(),
+            })?
+            .to_string_lossy()
+            .into_owned();
+        if entry.file_type().is_dir() && !entry.path().is_symlink() {
+            let prefix = format!("{relative}/");
+            let needed = directories.contains(&relative)
+                || files.iter().any(|file| file.starts_with(&prefix))
+                || directories
+                    .iter()
+                    .any(|directory| directory.starts_with(&prefix));
+            if !needed {
+                fs::remove_dir_all(entry.path()).map_err(io_err)?;
+            }
+        } else if !files.contains(&relative)
+            && !crate::migration::is_whiteout_file(entry.path())
+            && !crate::migration::is_oci_whiteout_file(entry.path())
+        {
+            fs::remove_file(entry.path()).map_err(io_err)?;
+        }
+    }
+    Ok(())
 }
 
 fn non_default_contents(
     migrated: &BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
+    partitions: &[String],
     default_partition: &str,
 ) -> Vec<(String, MigrationContents)> {
-    migrated
+    partitions
         .iter()
-        .filter(|(partition, _)| partition.as_str() != default_partition)
-        .map(|(partition, (files, directories))| {
+        .filter(|partition| partition.as_str() != default_partition)
+        .map(|partition| {
+            let (files, directories) = migrated.get(partition).cloned().unwrap_or_default();
             (
                 partition.clone(),
                 MigrationContents {
-                    files: files.iter().cloned().collect(),
-                    directories: directories.iter().cloned().collect(),
+                    files: files.into_iter().collect(),
+                    directories: directories.into_iter().collect(),
                 },
             )
         })
@@ -922,13 +1858,14 @@ fn json_to_value(json: &serde_json::Value) -> crate::yaml_emitter::Value {
     }
 }
 
-fn invalid_action(message: &str) -> PartsError {
+fn invalid_action(message: &str) -> ExecutionError {
     PartsError::InvalidAction {
         message: message.to_string(),
     }
+    .into()
 }
 
-fn bump_state_file(state_file: &Path) -> Result<(), PartsError> {
+fn bump_state_file(state_file: &Path) -> Result<(), ExecutionError> {
     let file = fs::OpenOptions::new()
         .write(true)
         .open(state_file)
@@ -939,7 +1876,7 @@ fn bump_state_file(state_file: &Path) -> Result<(), PartsError> {
 
 /// copytree(symlinks=True): replicate symlinks, copy files with
 /// file_utils.copy semantics.
-fn copy_tree_symlinks(src: &Path, dst: &Path) -> Result<(), PartsError> {
+fn copy_tree_symlinks(src: &Path, dst: &Path) -> Result<(), ExecutionError> {
     if !src.is_dir() {
         return Ok(());
     }
@@ -951,7 +1888,7 @@ fn copy_tree_symlinks(src: &Path, dst: &Path) -> Result<(), PartsError> {
         let meta = fs::symlink_metadata(&from).map_err(io_err)?;
         if meta.file_type().is_symlink() {
             let target = fs::read_link(&from).map_err(io_err)?;
-            std::os::unix::fs::symlink(target, &to).ok();
+            std::os::unix::fs::symlink(target, &to).map_err(io_err)?;
         } else if meta.is_dir() {
             copy_tree_symlinks(&from, &to)?;
         } else {
@@ -963,7 +1900,7 @@ fn copy_tree_symlinks(src: &Path, dst: &Path) -> Result<(), PartsError> {
     Ok(())
 }
 
-fn remove_state_file(path: &Path) -> Result<(), PartsError> {
+fn remove_state_file(path: &Path) -> Result<(), ExecutionError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -971,10 +1908,11 @@ fn remove_state_file(path: &Path) -> Result<(), PartsError> {
     }
 }
 
-fn io_err(err: std::io::Error) -> PartsError {
+fn io_err(err: std::io::Error) -> ExecutionError {
     PartsError::CopyIo {
         message: format!("{err}"),
     }
+    .into()
 }
 
 // ---------------------------------------------------------------------------
@@ -984,7 +1922,32 @@ fn io_err(err: std::io::Error) -> PartsError {
 static LAST_STATE_WRITE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 const STATE_WRITE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
-fn write_state(dirs: &PartDirs, state: &StepStateData) -> Result<(), PartsError> {
+fn write_state(dirs: &PartDirs, state: &StepStateData) -> Result<(), ExecutionError> {
+    let state_file = dirs.part_state_dir.join(state.step().state_file_name());
+    write_state_file(&state_file, state)
+}
+
+fn write_state_file(state_file: &Path, state: &StepStateData) -> Result<(), ExecutionError> {
+    write_text_file(state_file, &state.to_yaml())
+}
+
+fn write_slices_state(state_file: &Path, slices: &[String]) -> Result<(), ExecutionError> {
+    let yaml = if slices.is_empty() {
+        "slices: !!set {}\n".to_string()
+    } else {
+        format!(
+            "slices: !!set\n{}\n",
+            slices
+                .iter()
+                .map(|slice| format!("  {slice}: null"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    write_text_file(state_file, &yaml)
+}
+
+fn write_text_file(state_file: &Path, text: &str) -> Result<(), ExecutionError> {
     let mut last_write = LAST_STATE_WRITE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -994,11 +1957,10 @@ fn write_state(dirs: &PartDirs, state: &StepStateData) -> Result<(), PartsError>
             std::thread::sleep(STATE_WRITE_INTERVAL - elapsed);
         }
     }
-    let state_file = dirs.part_state_dir.join(state.step().state_file_name());
     if let Some(parent) = state_file.parent() {
         fs::create_dir_all(parent).map_err(io_err)?;
     }
-    fs::write(&state_file, state.to_yaml()).map_err(io_err)?;
+    fs::write(state_file, text).map_err(io_err)?;
     *last_write = Some(std::time::Instant::now());
     Ok(())
 }
@@ -1061,6 +2023,8 @@ mod tests {
             stage_files: vec!["*".to_string()],
             partitions: vec!["default".to_string(), "other".to_string()],
             default_partition: "default".to_string(),
+            part_src_subdir: Default::default(),
+            part_build_subdir: Default::default(),
             organize_files: Default::default(),
             permissions: vec![],
             has_overlay: true,
@@ -1232,6 +2196,8 @@ mod tests {
             stage_files: vec![],
             partitions: vec!["default".to_string()],
             default_partition: "default".to_string(),
+            part_src_subdir: Default::default(),
+            part_build_subdir: Default::default(),
             organize_files: Default::default(),
             permissions: vec![],
             has_overlay: false,
@@ -1327,7 +2293,7 @@ mod tests {
     }
 
     #[test]
-    fn updates_missing_state_do_not_create_empty_files() {
+    fn updates_missing_state_writes_complete_files() {
         let tmp = tempfile::tempdir().unwrap();
         let backend = NullBackend::default();
         let executor = Executor::new(
@@ -1340,26 +2306,14 @@ mod tests {
         );
 
         let pull_update = Action::new("p1", Step::Pull).with_type(ActionType::Update);
-        assert!(executor.execute(&[pull_update]).is_err());
-        assert!(
-            !executor
-                .dirs("p1")
-                .unwrap()
-                .part_state_dir
-                .join("pull")
-                .exists()
-        );
+        executor.execute(&[pull_update]).unwrap();
+        let pull = read_state(&executor, Step::Pull);
+        assert!(matches!(pull, StepStateData::Pull(_)));
 
         let build_update = Action::new("p1", Step::Build).with_type(ActionType::Update);
-        assert!(executor.execute(&[build_update]).is_err());
-        assert!(
-            !executor
-                .dirs("p1")
-                .unwrap()
-                .part_state_dir
-                .join("build")
-                .exists()
-        );
+        executor.execute(&[build_update]).unwrap();
+        let build = read_state(&executor, Step::Build);
+        assert!(matches!(build, StepStateData::Build(_)));
     }
 
     #[test]

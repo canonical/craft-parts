@@ -36,6 +36,7 @@ from craft_parts.steps import Step
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from craft_parts.executor.backend import LifecycleBackend
     from craft_parts.parts import Part
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,7 @@ def compute_source_outdated(
     *,
     cache_dir: Path,
     ignore_outdated: list[str] | None = None,
+    backend: LifecycleBackend | None = None,
 ) -> dict[str, tuple[list[str], list[str]]]:
     """Compute per-part source outdatedness (files, dirs) via source handlers.
 
@@ -85,6 +87,15 @@ def compute_source_outdated(
             continue
         state_file = work_dir / "parts" / part.name / "state" / Step.PULL.name.lower()
         if not state_file.is_file():
+            continue
+        if backend is not None:
+            try:
+                if backend.source_check_if_outdated(
+                    part.name, state_file, ignore_files=ignore_outdated
+                ):
+                    out[part.name] = backend.source_get_outdated_files(part.name)
+            except SourceUpdateUnsupported:
+                continue
             continue
         handler = get_source_handler(
             cache_dir=cache_dir,
@@ -147,12 +158,17 @@ def plan_with_rust(  # noqa: PLR0913
     cache_dir: Path,
     ignore_outdated: list[str] | None = None,
     session_id: str = "",
+    backend: LifecycleBackend | None = None,
 ) -> list:
     """Plan via the Rust engine; returns Python Action objects."""
     base_hash_arg = list(base_layer_hash) if base_layer_hash is not None else None
     part_snapshots = build_part_snapshots(part_list)
     source_outdated = compute_source_outdated(
-        part_list, work_dir, cache_dir=cache_dir, ignore_outdated=ignore_outdated
+        part_list,
+        work_dir,
+        cache_dir=cache_dir,
+        ignore_outdated=ignore_outdated,
+        backend=backend,
     )
     source_outdated_flat = [
         (name, files, dirs) for name, (files, dirs) in source_outdated.items()

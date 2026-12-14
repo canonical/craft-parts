@@ -247,7 +247,7 @@ pub fn invalidate_session(session_id: &str) {
     });
 }
 
-fn map_parts_error(py: Python<'_>, err: PartsError) -> PyErr {
+pub(crate) fn map_parts_error(py: Python<'_>, err: PartsError) -> PyErr {
     match build_python_error(py, err) {
         Ok(error) => error,
         Err(error) => error,
@@ -306,7 +306,21 @@ fn build_python_error(py: Python<'_>, err: PartsError) -> PyResult<PyErr> {
             kwargs.set_item("part_name", part_name)?;
             kwargs.set_item("scriptlet_name", scriptlet_name)?;
             kwargs.set_item("exit_code", exit_code)?;
-            kwargs.set_item("stderr", pyo3::types::PyBytes::new(py, stderr.as_bytes()))?;
+            kwargs.set_item("stderr", pyo3::types::PyBytes::new(py, stderr.as_slice()))?;
+            Ok(PyErr::from_value(error_class.call((), Some(&kwargs))?))
+        }
+        PartsError::PluginBuild {
+            part_name,
+            plugin_name,
+            stderr,
+        } => {
+            kwargs.set_item("part_name", part_name)?;
+            kwargs.set_item("plugin_name", plugin_name)?;
+            kwargs.set_item("stderr", pyo3::types::PyBytes::new(py, stderr.as_slice()))?;
+            Ok(PyErr::from_value(error_class.call((), Some(&kwargs))?))
+        }
+        PartsError::PluginPull { part_name } => {
+            kwargs.set_item("part_name", part_name)?;
             Ok(PyErr::from_value(error_class.call((), Some(&kwargs))?))
         }
         PartsError::PartFilesConflict {
@@ -398,7 +412,10 @@ fn project_vars_to_py(
     unmarshal.call((py_data,), None).map(Into::into)
 }
 
-fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<pyo3::Py<pyo3::PyAny>> {
+pub(crate) fn json_to_py(
+    py: Python<'_>,
+    value: &serde_json::Value,
+) -> PyResult<pyo3::Py<pyo3::PyAny>> {
     match value {
         serde_json::Value::Null => Ok(py.None()),
         serde_json::Value::Bool(b) => {
@@ -436,7 +453,7 @@ fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<pyo3::Py<py
     }
 }
 
-fn json_value_from_py(
+pub(crate) fn json_value_from_py(
     value: &Bound<'_, PyAny>,
 ) -> PyResult<std::collections::BTreeMap<String, serde_json::Value>> {
     // Expect a mapping of primitive JSON-compatible values.
@@ -720,7 +737,7 @@ mod tests {
                     part_name: "foo".to_string(),
                     scriptlet_name: "override-build".to_string(),
                     exit_code: 42,
-                    stderr: "first\n+ command\nfailure".to_string(),
+                    stderr: b"first\n+ command\nfailure".to_vec(),
                 },
             );
 

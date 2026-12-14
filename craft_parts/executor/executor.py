@@ -26,6 +26,7 @@ from typing_extensions import Self
 
 from craft_parts import callbacks, errors, overlays, packages, parts, plugins
 from craft_parts.actions import Action, ActionType
+from craft_parts.features import Features
 from craft_parts.infos import PartInfo, ProjectInfo, StepInfo
 from craft_parts.overlays import LayerHash, OverlayManager
 from craft_parts.packages import chisel
@@ -85,6 +86,38 @@ class Executor:
         self._ignore_patterns = ignore_patterns
         self._use_host_sources = use_host_sources
         self._build_environment = build_environment
+        self._on_state_change = None
+        self._rust_session = None
+        self._backend = None
+        try:
+            from craft_parts._rs.execution import RustExecutionSession  # noqa: PLC0415
+        except ImportError:
+            pass
+        else:
+            from .backend import LifecycleBackend  # noqa: PLC0415
+
+            self._backend = LifecycleBackend(
+                part_list=self._part_list,
+                project_info=project_info,
+                extra_build_packages=extra_build_packages,
+                extra_build_snaps=extra_build_snaps,
+                track_stage_packages=track_stage_packages,
+                ignore_patterns=ignore_patterns,
+                base_layer_dir=base_layer_dir,
+                base_layer_hash=base_layer_hash,
+                use_host_sources=use_host_sources,
+                build_environment=build_environment,
+            )
+            self._rust_session = RustExecutionSession(
+                self._backend,
+                self._backend.execution_parts(),
+                str(project_info.dirs.work_dir),
+                list(base_layer_hash.digest) if base_layer_hash else None,
+                track_stage_packages,
+                Features().enable_overlay,
+                Features().enable_partitions,
+                list(project_info.partitions),
+            )
 
         # The cache layer level is set to the first part that doesn't organize
         # to the overlay coming after a part that organizes to the overlay.
@@ -111,6 +144,9 @@ class Executor:
 
         This method is called before executing lifecycle actions.
         """
+        if self._rust_session is not None:
+            self._rust_session.prologue()
+            return
         self._install_build_packages()
         self._install_build_snaps()
         self._cut_build_slices()
@@ -146,6 +182,9 @@ class Executor:
 
         This method is called after executing lifecycle actions.
         """
+        if self._rust_session is not None:
+            self._rust_session.epilogue()
+            return
         self._project_info.execution_finished = True
         callbacks.run_epilogue(self._project_info)
 
@@ -163,6 +202,9 @@ class Executor:
 
         :raises InvalidActionException: If the action parameters are invalid.
         """
+        if self._rust_session is not None:
+            self._rust_session.execute(actions, stdout, stderr)
+            return
         if isinstance(actions, Action):
             actions = [actions]
 
@@ -178,6 +220,9 @@ class Executor:
             specified, all parts will be cleaned and work directories
             will be removed.
         """
+        if self._rust_session is not None:
+            self._rust_session.clean(initial_step.name, part_names)
+            return
         selected_parts = parts.part_list_by_name(part_names, self._part_list)
 
         selected_steps = [initial_step, *initial_step.next_steps()]
@@ -449,4 +494,8 @@ class ExecutionContext:
 
         :raises InvalidActionException: If the action parameters are invalid.
         """
-        self._executor.execute(actions, stdout=stdout, stderr=stderr)
+        try:
+            self._executor.execute(actions, stdout=stdout, stderr=stderr)
+        finally:
+            if self._executor._on_state_change is not None:  # noqa: SLF001
+                self._executor._on_state_change()  # noqa: SLF001

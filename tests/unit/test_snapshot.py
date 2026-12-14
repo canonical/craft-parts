@@ -24,9 +24,14 @@ import pytest
 from craft_parts import ActionType, LifecycleManager, Step
 from craft_parts.infos import ProjectOptions
 from craft_parts.snapshot import compute_source_outdated
+from craft_parts.sources import sources as source_registry
 from craft_parts.sources.errors import SourceUpdateUnsupported
 from craft_parts.state_manager import states
 from craft_parts.state_manager.state_manager import get_part_properties
+
+
+def setup_function() -> None:
+    source_registry._SOURCES.clear()
 
 
 def _local_source_manager(work_dir: Path) -> LifecycleManager:
@@ -86,16 +91,23 @@ def test_ignore_outdated_patterns_reach_source_handler(
         application_name="test",
         cache_dir=tmp_path / "cache",
         work_dir=tmp_path,
+        ignore_local_sources=["local/*"],
         ignore_outdated=["ignored/*"],
     )
     _write_pull_state(lifecycle)
+    handler = mocker.Mock()
+    handler.check_if_outdated.return_value = False
     handler_factory = mocker.patch(
-        "craft_parts.snapshot.get_source_handler", return_value=None
+        "craft_parts.snapshot.get_source_handler", return_value=handler
     )
 
     lifecycle.plan(Step.PULL)
 
-    assert handler_factory.call_args.kwargs["ignore_patterns"] == ["ignored/*"]
+    assert handler_factory.call_args.kwargs["ignore_patterns"] == ["local/*"]
+    handler.check_if_outdated.assert_called_once_with(
+        str(tmp_path / "parts" / "p1" / "state" / "pull"),
+        ignore_files=["ignored/*", "local/*"],
+    )
 
 
 def test_source_construction_errors_propagate(tmp_path: Path, mocker: Any) -> None:

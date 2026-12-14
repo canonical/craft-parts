@@ -7,6 +7,25 @@
 //! pyo3 types so it stays unit-testable.
 
 /// Errors the lifecycle engine can produce.
+#[derive(Debug)]
+pub enum ExecutionError {
+    Lifecycle(PartsError),
+    Python(pyo3::PyErr),
+}
+
+impl From<PartsError> for ExecutionError {
+    fn from(error: PartsError) -> Self {
+        Self::Lifecycle(error)
+    }
+}
+
+impl From<pyo3::PyErr> for ExecutionError {
+    fn from(error: pyo3::PyErr) -> Self {
+        Self::Python(error)
+    }
+}
+
+/// Errors the lifecycle engine can produce.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartsError {
     /// A dependency cycle in the parts definition
@@ -42,8 +61,16 @@ pub enum PartsError {
         part_name: String,
         scriptlet_name: String,
         exit_code: i32,
-        stderr: String,
+        stderr: Vec<u8>,
     },
+    /// Plugin build command failure (Python: `errors.PluginBuildError`).
+    PluginBuild {
+        part_name: String,
+        plugin_name: String,
+        stderr: Vec<u8>,
+    },
+    /// Plugin pull command failure (Python: `errors.PluginPullError`).
+    PluginPull { part_name: String },
     /// Conflicting files between two parts (Python: `errors.PartFilesConflict`).
     PartFilesConflict {
         part_name: String,
@@ -85,6 +112,8 @@ impl PartsError {
             PartsError::InvalidAction { .. } => "InvalidAction",
             PartsError::BuildSlicesEnvironment => "BuildSlicesEnvironmentError",
             PartsError::ScriptletRun { .. } => "ScriptletRunError",
+            PartsError::PluginBuild { .. } => "PluginBuildError",
+            PartsError::PluginPull { .. } => "PluginPullError",
             PartsError::PartFilesConflict { .. } => "PartFilesConflict",
             PartsError::OverlayStageConflict { .. } => "OverlayStageConflict",
         }
@@ -117,6 +146,12 @@ impl PartsError {
                 exit_code,
                 ..
             } => format!("'{scriptlet_name}' in part '{part_name}' failed with code {exit_code}."),
+            PartsError::PluginBuild { part_name, .. } => {
+                format!("Failed to run the build script for part {part_name:?}.")
+            }
+            PartsError::PluginPull { part_name } => {
+                format!("Failed to run the pull script for part {part_name:?}.")
+            }
             PartsError::PartFilesConflict {
                 part_name,
                 other_part_name,
@@ -154,6 +189,7 @@ impl PartsError {
             | PartsError::PartFilesConflict { .. }
             | PartsError::OverlayStageConflict { .. }
             | PartsError::InvalidAction { .. }
+            | PartsError::PluginPull { .. }
             | PartsError::SortParts(_) => None,
             PartsError::BuildSlicesEnvironment => Some(
                 "Add 'bash_bins' and 'base-files_base' to the 'build-slices' key of one of the parts that declare build slices or to the root-level 'build-slices' key.".to_string(),
@@ -161,6 +197,7 @@ impl PartsError {
             PartsError::ScriptletRun { .. } => Some(
                 "Review the scriptlet and make sure it's correct.".to_string(),
             ),
+            PartsError::PluginBuild { stderr, .. } => Some(String::from_utf8_lossy(stderr).into_owned()),
         }
     }
 
@@ -183,6 +220,7 @@ impl PartsError {
             | PartsError::PartFilesConflict { .. }
             | PartsError::OverlayStageConflict { .. }
             | PartsError::InvalidAction { .. }
+            | PartsError::PluginPull { .. }
             | PartsError::SortParts(_) => None,
             PartsError::BuildSlicesEnvironment => Some(
                 "Add 'bash_bins' and 'base-files_base' to the 'build-slices' key of one of the parts that declare build slices or to the root-level 'build-slices' key.".to_string(),
@@ -190,6 +228,9 @@ impl PartsError {
             PartsError::ScriptletRun { .. } => Some(
                 "Review the scriptlet and make sure it's correct.".to_string(),
             ),
+            PartsError::PluginBuild { plugin_name, .. } => Some(format!(
+                "Check the build output and verify the project can work with the {plugin_name:?} plugin."
+            )),
         }
     }
 }

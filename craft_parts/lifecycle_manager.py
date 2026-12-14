@@ -248,6 +248,11 @@ class LifecycleManager:
             build_environment=build_environment,
         )
         self._project_info = project_info
+        self._execution_backend = self._executor._backend  # noqa: SLF001
+        if self._executor._rust_session is not None:  # noqa: SLF001
+            self._executor._on_state_change = (  # noqa: SLF001
+                lambda: snapshot.invalidate_session(self._session_id)
+            )
         # Raw bytes of the overlay base layer hash for the Rust planner.
         self._base_layer_hash = base_layer_hash
         # Unique id linking this manager to its Rust planning session.
@@ -322,6 +327,7 @@ class LifecycleManager:
             cache_dir=self._project_info.cache_dir,
             ignore_outdated=self._ignore_outdated,
             session_id=self._session_id,
+            backend=self._execution_backend,
         )
 
     def reload_state(self) -> None:

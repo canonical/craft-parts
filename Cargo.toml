@@ -7,32 +7,21 @@ rust-version = "1.91"  # Latest version available from the Noble archives (rustc
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[features]
-default = []
-preview-executor = [
-  "dep:filetime",
-  "dep:libc",
-  "dep:nix",
-  "dep:regex",
-  "dep:walkdir",
-  "dep:xattr",
-]
-
 [dependencies]
 anyhow = "1.0.104"
-filetime = { version = "0.2.30", optional = true }
-libc = { version = "0.2.191", optional = true }
+filetime = "0.2.30"
+libc = "0.2.191"
 # Feature set for the lifecycle port's needs (file ops, mount/chroot, process,
 # user id lookups); nix's default features are empty.
-nix = { version = "0.32.0", features = ["fs", "mount", "process", "user", "signal"], optional = true }
+nix = { version = "0.32.0", features = ["fs", "mount", "process", "user", "signal"] }
 pyo3 = { workspace = true }
-regex = { version = "1.13.2", optional = true }
+regex = "1.13.2"
 serde = "1.0.229"
 serde_derive = "1.0.229"
 serde_json = "1.0.157"
 sha1 = "0.11.0"
-walkdir = { version = "3.0.0", optional = true }
-xattr = { version = "1.7.0", optional = true }
+walkdir = "3.0.0"
+xattr = "1.7.0"
 
 [dev-dependencies]
 pyo3 = { workspace = true, features = ["auto-initialize"] }

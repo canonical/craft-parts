@@ -16,6 +16,21 @@ pub struct PartsError {
     doc_slug: Option<String>,
 }
 
+impl PartsError {
+    pub(crate) fn from_parts(
+        brief: String,
+        details: Option<String>,
+        resolution: Option<String>,
+    ) -> Self {
+        Self {
+            brief,
+            details,
+            resolution,
+            doc_slug: None,
+        }
+    }
+}
+
 /// Unexpected error.
 ///
 /// :param brief: Brief description of error.

@@ -308,37 +308,42 @@ pub fn process_api_command(
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
+/// Captured output from a completed scriptlet.
+pub struct ScriptletOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
 /// Serve craftctl requests on `socket_path` until the scriptlet process
 /// exits. Mirrors the Python select() pump: one connection at a time,
 /// one request per connection, replies OK/ERR per the protocol, while
-/// the scriptlet (a child bash) runs.
+/// forwarding and capturing the child's output streams.
 pub fn start_craftctl_server(
     socket_path: &std::path::Path,
     part_name: &str,
     scriptlet_name: &str,
+    stdout_fd: Option<i32>,
+    stderr_fd: Option<i32>,
     process: &mut dyn FnMut() -> std::process::Command,
     set_var: &mut dyn FnMut(&str, &str) -> Result<(), String>,
     get_var: &mut dyn FnMut(&str) -> Result<String, String>,
     run_default: &mut dyn FnMut() -> Result<(), ControlApiError>,
-) -> std::io::Result<std::process::ExitStatus> {
+) -> std::io::Result<ScriptletOutput> {
     let listener = UnixListener::bind(socket_path)?;
+    listener.set_nonblocking(true)?;
     let mut child = process().spawn()?;
-    // PARTS_CTL_SOCKET is injected into the child's environment by the
-    // caller (the backend writes the environment script that exports
-    // it), so the child finds the socket via its env.
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout_reader = std::thread::spawn(move || read_and_forward(stdout, stdout_fd, false));
+    let stderr_reader = std::thread::spawn(move || read_and_forward(stderr, stderr_fd, true));
 
-    loop {
-        // Serve until the scriptlet exits (waitpid would block; poll).
+    let status = loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(status);
+            break status;
         }
-        // Accept with a timeout so we can poll the child.
-        listener
-            .set_nonblocking(true)
-            .expect("set_nonblocking on listener");
         match listener.accept() {
             Ok((stream, _)) => {
-                listener.set_nonblocking(false).ok();
                 serve_connection(
                     stream,
                     part_name,
@@ -349,10 +354,54 @@ pub fn start_craftctl_server(
                 );
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
             Err(err) => return Err(err),
         }
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| std::io::Error::other("stdout reader panicked"))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| std::io::Error::other("stderr reader panicked"))??;
+    Ok(ScriptletOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_and_forward<R: std::io::Read>(
+    mut reader: R,
+    destination: Option<i32>,
+    error: bool,
+) -> std::io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        captured.extend_from_slice(&buffer[..count]);
+        if destination == Some(-3) {
+            continue;
+        }
+        if let Some(fd) = destination {
+            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            let mut file = std::fs::File::from(borrowed.try_clone_to_owned()?);
+            file.write_all(&buffer[..count])?;
+        } else if error {
+            std::io::stderr().write_all(&buffer[..count])?;
+        } else {
+            std::io::stdout().write_all(&buffer[..count])?;
+        }
+    }
+    if destination == Some(-3) {
+        Ok(Vec::new())
+    } else {
+        Ok(captured)
     }
 }
 
