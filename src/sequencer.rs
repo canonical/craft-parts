@@ -208,10 +208,6 @@ impl Sequencer {
         self.sm.reload_state_file(part_name, step, mtime, yaml_text)
     }
 
-    pub fn remove_state_file(&mut self, part_name: &str, step: Step) {
-        self.sm.remove_state_file(part_name, step);
-    }
-
     /// Set a part's stored layer hash (loaded from disk).
     pub fn set_layer_hash(&mut self, part_name: &str, hash: Option<Vec<u8>>) {
         self.layer_hashes.insert(part_name.to_string(), hash);
@@ -797,6 +793,7 @@ pub fn load_layer_hash_file(_part_name: &str, state_dir: &std::path::Path) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::states::StepStateData;
 
     #[test]
     fn layer_hash_matches_python() {
@@ -940,5 +937,210 @@ mod tests {
         // Second plan after states exist: SKIP with "already ran".
         assert_eq!(actions.len(), 2); // pull, build
         assert!(actions.iter().all(|a| a.action_type == ActionType::Skip));
+    }
+
+    #[test]
+    fn plan_skip_and_rerun_matrix() {
+        for (rerun, target_type, target_reason) in [
+            (false, ActionType::Skip, "already ran"),
+            (true, ActionType::Rerun, "rerun step"),
+        ] {
+            for step in [Step::Pull, Step::Build, Step::Stage, Step::Prime] {
+                let mut sequencer = Sequencer::new(
+                    vec![part("p1")],
+                    Default::default(),
+                    &[],
+                    None,
+                    false,
+                    Box::new(|_| None),
+                )
+                .unwrap();
+                sequencer.sm.state_db.set(
+                    "p1",
+                    step,
+                    crate::state_manager::StateWrapper {
+                        state: crate::states::synthetic_for_with_overlay_hash(
+                            step,
+                            vec![(
+                                "plugin".to_string(),
+                                crate::yaml_emitter::Value::Str("nil".to_string()),
+                            )],
+                            &Default::default(),
+                            Some(String::new()),
+                        ),
+                        serial: 0,
+                        step_updated: true,
+                    },
+                );
+
+                let actions = sequencer.plan(step, None, rerun).unwrap();
+
+                let actual: Vec<(Step, ActionType, Option<String>)> = actions
+                    .iter()
+                    .map(|action| (action.step, action.action_type, action.reason.clone()))
+                    .collect();
+                let expected: Vec<(Step, ActionType, Option<String>)> = step
+                    .previous_steps(false)
+                    .into_iter()
+                    .map(|previous| (previous, ActionType::Run, None))
+                    .chain(std::iter::once((
+                        step,
+                        target_type,
+                        Some(target_reason.to_string()),
+                    )))
+                    .collect();
+                assert_eq!(actual, expected, "step {step:?}, rerun={rerun}");
+            }
+        }
+    }
+
+    #[test]
+    fn plan_synthesizes_complete_step_states() {
+        let mut sequencer = Sequencer::new(
+            vec![part("p1")],
+            Default::default(),
+            &[],
+            None,
+            false,
+            Box::new(|_| None),
+        )
+        .unwrap();
+        sequencer.plan(Step::Prime, None, false).unwrap();
+        let base = crate::states::MigrationState {
+            partition: None,
+            files: vec![],
+            directories: vec![],
+            partitions_contents: vec![],
+            part_properties: vec![(
+                "plugin".to_string(),
+                crate::yaml_emitter::Value::Str("nil".to_string()),
+            )],
+            project_options: Default::default(),
+        };
+        let expected = [
+            (
+                Step::Pull,
+                StepStateData::Pull(crate::states::PullState {
+                    base: base.clone(),
+                    assets: Default::default(),
+                    outdated_dirs: None,
+                    outdated_files: None,
+                }),
+            ),
+            (
+                Step::Build,
+                StepStateData::Build(crate::states::BuildState {
+                    base: base.clone(),
+                    assets: Default::default(),
+                    overlay_hash: Some(String::new()),
+                }),
+            ),
+            (
+                Step::Stage,
+                StepStateData::Stage(crate::states::StageState {
+                    base: base.clone(),
+                    backstage_files: vec![],
+                    backstage_directories: vec![],
+                    overlay_hash: Some(String::new()),
+                }),
+            ),
+            (
+                Step::Prime,
+                StepStateData::Prime(crate::states::PrimeState {
+                    base,
+                    dependency_paths: vec![],
+                    primed_stage_packages: vec![],
+                }),
+            ),
+        ];
+
+        for (step, expected) in expected {
+            let actual = &sequencer.sm.state_db.get("p1", step).unwrap().state;
+            assert_eq!(actual, &expected);
+        }
+    }
+
+    #[test]
+    fn overlay_consistency_skip_last_matrix() {
+        let mut sequencer = Sequencer::new(
+            vec![part("p1"), part("p2")],
+            Default::default(),
+            &[],
+            None,
+            true,
+            Box::new(|_| None),
+        )
+        .unwrap();
+        let p1_hash = compute_layer_hash(&OverlayParams::default(), None);
+        sequencer.set_layer_hash("p1", Some(p1_hash.clone()));
+        let expected = compute_layer_hash(&OverlayParams::default(), Some(&p1_hash));
+
+        let value = sequencer.ensure_overlay_consistency("p2", None, true);
+        assert_eq!(value, Some(expected.clone()));
+        assert!(sequencer.actions.is_empty());
+
+        let value = sequencer.ensure_overlay_consistency("p2", None, false);
+        assert_eq!(value, Some(expected.clone()));
+        assert_eq!(sequencer.actions.len(), 2);
+        assert!(sequencer.actions.iter().any(|action| {
+            action.part_name == "p2"
+                && action.step == Step::Overlay
+                && action.action_type == ActionType::Run
+        }));
+
+        sequencer.actions.clear();
+        sequencer.set_layer_hash("p1", Some(vec![0]));
+        let value = sequencer.ensure_overlay_consistency("p2", Some("test".to_string()), true);
+        assert_eq!(value, Some(expected));
+        assert!(sequencer.actions.iter().any(|action| {
+            action.part_name == "p1"
+                && action.step == Step::Overlay
+                && action.reason.as_deref() == Some("test")
+        }));
+    }
+
+    #[test]
+    fn stage_overlay_hash_skip_and_rerun() {
+        let mut overlay_part = part("p1");
+        overlay_part.has_overlay = true;
+        overlay_part.part_state.has_overlay = true;
+        let mut sequencer = Sequencer::new(
+            vec![overlay_part],
+            Default::default(),
+            &[],
+            None,
+            true,
+            Box::new(|_| None),
+        )
+        .unwrap();
+        sequencer.set_layer_hash("p1", Some(vec![0; 4]));
+        for (overlay_hash, should_rerun) in [("00000000", false), ("11111111", true)] {
+            sequencer.sm.state_db.set(
+                "p1",
+                Step::Stage,
+                crate::state_manager::StateWrapper {
+                    state: crate::states::synthetic_for_with_overlay_hash(
+                        Step::Stage,
+                        vec![],
+                        &Default::default(),
+                        Some(overlay_hash.to_string()),
+                    ),
+                    serial: 0,
+                    step_updated: false,
+                },
+            );
+
+            assert_eq!(
+                sequencer.check_overlay_dependencies("p1", Step::Stage),
+                should_rerun
+            );
+        }
+        let stage_action = sequencer
+            .actions
+            .iter()
+            .find(|action| action.step == Step::Stage)
+            .unwrap();
+        assert_eq!(stage_action.action_type, ActionType::Rerun);
+        assert_eq!(stage_action.reason.as_deref(), Some("overlay changed"));
     }
 }

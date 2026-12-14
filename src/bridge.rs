@@ -191,15 +191,6 @@ pub fn plan_actions(
                         .map_err(|err| map_parts_error(py, err))?;
                 }
             }
-            let deleted: Vec<(String, Step)> = session
-                .state_files
-                .keys()
-                .filter(|key| !fingerprints.contains_key(*key))
-                .cloned()
-                .collect();
-            for (part_name, step) in deleted {
-                session.sequencer.remove_state_file(&part_name, step);
-            }
             session
         }
         None => PlannerSession {

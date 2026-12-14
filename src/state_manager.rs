@@ -317,11 +317,6 @@ impl StateManager {
         Ok(())
     }
 
-    pub fn remove_state_file(&mut self, part_name: &str, step: Step) {
-        self.state_db.remove(part_name, step);
-        self.dirty_report_cache.get_mut().clear();
-    }
-
     pub fn has_step_run(&self, part_name: &str, step: Step) -> bool {
         self.state_db.test(part_name, step)
     }
