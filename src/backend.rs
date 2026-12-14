@@ -54,6 +54,13 @@ pub trait LifecycleBackend {
     fn source_pull(&self, part_name: &str) -> Result<(), PartsError>;
     /// Run the source update.
     fn source_update(&self, part_name: &str, state_file: &Path) -> Result<(), PartsError>;
+    /// Source-specific details recorded in pull assets.
+    fn source_details(
+        &self,
+        part_name: &str,
+    ) -> Result<Option<BTreeMap<String, Option<String>>>, PartsError>;
+    /// Current project options, including live project variables.
+    fn project_options(&self) -> Result<crate::project_vars::ProjectOptions, PartsError>;
 
     // -- callbacks --
 
@@ -110,10 +117,20 @@ pub trait LifecycleBackend {
     ) -> Result<(), PartsError>;
 }
 
-/// A no-op backend for pure-planning tests: every operation is stubbed
-/// with empty behavior, so executor control flow can be exercised
-/// without Python.
-pub struct NullBackend;
+/// A configurable no-op backend for executor control-flow and state tests.
+#[derive(Default)]
+pub struct NullBackend {
+    pub project_options: crate::project_vars::ProjectOptions,
+    pub source_details: Option<BTreeMap<String, Option<String>>>,
+    pub stage_packages: Option<Vec<String>>,
+    pub stage_snaps: Option<Vec<String>>,
+    pub build_packages: Vec<String>,
+    pub build_snaps: Vec<String>,
+    pub installed_packages: Vec<String>,
+    pub installed_snaps: Vec<String>,
+    pub system_info: Option<String>,
+    pub primed_stage_package: Option<String>,
+}
 
 impl LifecycleBackend for NullBackend {
     fn get_build_commands(&self, _part_name: &str) -> Result<Vec<String>, PartsError> {
@@ -126,10 +143,10 @@ impl LifecycleBackend for NullBackend {
         Ok(Default::default())
     }
     fn get_build_packages(&self, _part_name: &str) -> Result<Vec<String>, PartsError> {
-        Ok(vec![])
+        Ok(self.build_packages.clone())
     }
     fn get_build_snaps(&self, _part_name: &str) -> Result<Vec<String>, PartsError> {
-        Ok(vec![])
+        Ok(self.build_snaps.clone())
     }
     fn plugin_get_build_properties(&self, _part_name: &str) -> Result<Vec<String>, PartsError> {
         Ok(vec![])
@@ -150,6 +167,15 @@ impl LifecycleBackend for NullBackend {
     fn source_update(&self, _part_name: &str, _state_file: &Path) -> Result<(), PartsError> {
         Ok(())
     }
+    fn source_details(
+        &self,
+        _part_name: &str,
+    ) -> Result<Option<BTreeMap<String, Option<String>>>, PartsError> {
+        Ok(self.source_details.clone())
+    }
+    fn project_options(&self) -> Result<crate::project_vars::ProjectOptions, PartsError> {
+        Ok(self.project_options.clone())
+    }
     fn run_prologue(&self) -> Result<(), PartsError> {
         Ok(())
     }
@@ -166,10 +192,10 @@ impl LifecycleBackend for NullBackend {
         Ok(())
     }
     fn fetch_stage_packages(&self, _part_name: &str) -> Result<Option<Vec<String>>, PartsError> {
-        Ok(None)
+        Ok(self.stage_packages.clone())
     }
     fn fetch_stage_snaps(&self, _part_name: &str) -> Result<Option<Vec<String>>, PartsError> {
-        Ok(None)
+        Ok(self.stage_snaps.clone())
     }
     fn install_packages(&self, _package_names: &[String]) -> Result<(), PartsError> {
         Ok(())
@@ -178,13 +204,16 @@ impl LifecycleBackend for NullBackend {
         Ok(())
     }
     fn get_installed_packages(&self) -> Result<Vec<String>, PartsError> {
-        Ok(vec![])
+        Ok(self.installed_packages.clone())
     }
     fn get_installed_snaps(&self) -> Result<Vec<String>, PartsError> {
-        Ok(vec![])
+        Ok(self.installed_snaps.clone())
     }
     fn get_system_info(&self) -> Result<String, PartsError> {
-        Ok("unknown".to_string())
+        Ok(self
+            .system_info
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string()))
     }
     fn generate_step_environment(
         &self,
@@ -210,7 +239,7 @@ impl LifecycleBackend for NullBackend {
         Ok(())
     }
     fn read_origin_stage_package(&self, _path: &Path) -> Result<Option<String>, PartsError> {
-        Ok(None)
+        Ok(self.primed_stage_package.clone())
     }
     fn verify_plugin_environment(&self, _part_name: &str) -> Result<(), PartsError> {
         Ok(())

@@ -752,10 +752,6 @@ mod tests {
         (dir, map)
     }
 
-    fn install_path(install: &Path, name: &str) -> String {
-        install.join(name).to_string_lossy().into_owned()
-    }
-
     #[test]
     fn organize_simple_file() {
         let (_dir, install_map) = setup();
