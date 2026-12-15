@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import pydantic
+from pydantic import RootModel
 from typing_extensions import Self
 
 from craft_parts import errors
@@ -149,7 +150,7 @@ class ProjectVar(pydantic.BaseModel):
         return self.model_dump(mode="json", by_alias=True)
 
 
-class ProjectVarInfo(pydantic.RootModel[dict[str, "ProjectVar | ProjectVarInfo"]]):
+class ProjectVarInfo(RootModel[dict[str, "ProjectVar | ProjectVarInfo"]]):
     """Project variables that can be updated using craftctl.
 
     This class wraps a nested dictionary of project variables.

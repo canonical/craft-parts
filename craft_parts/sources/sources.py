@@ -80,7 +80,7 @@ cases you want to refer to the documentation for the specific plugin.
 
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 import pydantic_core
 
@@ -124,7 +124,7 @@ def _get_type_name_from_model(model: type[BaseSourceModel]) -> str:
         return str(default)
     if source_type.annotation is None:
         raise TypeError("Source type needs an annotation.")
-    return str(source_type.annotation.__args__[0])
+    return str(get_args(source_type.annotation)[0])
 
 
 def register(source: SourceHandlerType, /) -> None:
