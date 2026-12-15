@@ -1,1 +1,6 @@
 # OSV Scanner configuration
+
+# unsafe-libyaml is a transitive dependency of serde_yaml, which is
+# deprecated and unmaintained (RUSTSEC-2030-0319); no fixed release exists.
+[[Ignore]]
+id = "RUSTSEC-2024-0449"
