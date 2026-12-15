@@ -97,6 +97,17 @@ impl Step {
             _ => None,
         }
     }
+
+    /// All steps, in execution order (mirrors Python `list(Step)`).
+    pub const fn all() -> [Step; 5] {
+        [
+            Step::Pull,
+            Step::Overlay,
+            Step::Build,
+            Step::Stage,
+            Step::Prime,
+        ]
+    }
 }
 
 /// Obtain the step a given step may depend on.
