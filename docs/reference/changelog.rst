@@ -19,6 +19,18 @@ Changelog
 
   For a complete list of commits, check out the `X.Y.Z`_ release on GitHub.
 
+.. _release-2.38.5:
+
+2.38.5 (unreleased)
+-------------------
+
+Bug fixes:
+
+- Running the build step again after a failed build no longer fails because of
+  files the failed build left in the part's install directory.
+
+For a complete list of commits, check out the `2.38.5`_ release on GitHub.
+
 .. _release-2.38.4:
 
 2.38.4 (2026-12-08)
@@ -2048,6 +2060,7 @@ For a complete list of commits, check out the `2.0.0`_ release on GitHub.
 .. _craft-cli issue #172: https://github.com/canonical/craft-cli/issues/172
 .. _Poetry: https://python-poetry.org
 
+.. _2.38.5: https://github.com/canonical/craft-parts/releases/tag/2.38.5
 .. _2.38.4: https://github.com/canonical/craft-parts/releases/tag/2.38.4
 .. _2.38.3: https://github.com/canonical/craft-parts/releases/tag/2.38.3
 .. _2.38.2: https://github.com/canonical/craft-parts/releases/tag/2.38.2
