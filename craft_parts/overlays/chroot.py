@@ -42,6 +42,9 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
+_CHROOT_CA_CERTIFICATES = "/etc/apt/craft-parts-ca-certificates.crt"
+_CHROOT_APT_CA_CONFIG = "/etc/apt/apt.conf.d/99craft-parts-ca-certificates"
+
 
 @dataclass(frozen=True)
 class BindMount:
@@ -404,16 +407,17 @@ _linux_mounts: Sequence[_Mount] = [
 # Mounts required to import host's Ubuntu Pro apt configuration to chroot
 _ubuntu_apt_mounts: Sequence[_Mount] = [
     _TempFSClone("/etc/apt", "/etc/apt", skip_missing=False),
-    _BindMount(
-        "/usr/share/ca-certificates/",
-        "/usr/share/ca-certificates/",
+    _ReadOnlyBindMount(
+        "/etc/ssl/certs/ca-certificates.crt",
+        _CHROOT_CA_CERTIFICATES,
+        skip_missing=False,
+    ),
+    _ReadOnlyBindMount(
+        Path(__file__).parent / "apt-ca-certificates.conf",
+        _CHROOT_APT_CA_CONFIG,
         skip_missing=False,
     ),
     _BindMount("/usr/share/keyrings/", "/usr/share/keyrings/", skip_missing=True),
-    _BindMount("/etc/ssl/certs/", "/etc/ssl/certs/", skip_missing=False),
-    _BindMount(
-        "/etc/ca-certificates.conf", "/etc/ca-certificates.conf", skip_missing=False
-    ),
 ]
 
 
