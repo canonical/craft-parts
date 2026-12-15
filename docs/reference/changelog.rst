@@ -21,16 +21,15 @@ Changelog
 
 .. _release-2.38.5:
 
-2.38.5 (2026-MM-DD)
+2.38.5 (unreleased)
 -------------------
 
 Bug fixes:
 
-- A part's install directory doesn't get cleaned if the prior build failed
-  (`#1780 <https://github.com/canonical/craft-parts/issues/1780>`__).
+- The stage collision check now runs once per stage phase instead of once for
+  every part's stage action.
 
 For a complete list of commits, check out the `2.38.5`_ release on GitHub.
-
 
 .. _release-2.38.4:
 
