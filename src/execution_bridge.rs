@@ -1063,6 +1063,7 @@ impl RustExecutionSession {
 #[pymethods]
 impl RustExecutionSession {
     #[new]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         _py: Python<'_>,
         backend: Py<PyAny>,
@@ -1385,8 +1386,8 @@ pub fn step_contents_from_py(result: &Py<PyAny>) -> PyResult<crate::executor::Ch
             migrated.insert(
                 partition,
                 (
-                    paths_from_py(&contents, "files")?,
-                    paths_from_py(&contents, "dirs")?,
+                    paths_from_py(contents, "files")?,
+                    paths_from_py(contents, "dirs")?,
                 ),
             );
         }
@@ -1409,7 +1410,7 @@ fn exit_status_code(status: &std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
-        return -status.signal().unwrap_or(1);
+        -status.signal().unwrap_or(1)
     }
     #[cfg(not(unix))]
     {

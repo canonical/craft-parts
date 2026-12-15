@@ -40,7 +40,7 @@ from craft_parts.infos import ProjectOptions, ProjectVarInfo
 from craft_parts.parts import get_build_slices
 from craft_parts.snapshot import (
     _validate_property_values,
-    compute_source_outdated,
+    source_specs_for_parts,
 )
 from craft_parts.sources import sources as source_registry
 from craft_parts.state_manager import states
@@ -832,13 +832,9 @@ def _bridge_plan(
     """
 
     work_dir = lifecycle.project_info.dirs.work_dir
-    source_outdated = compute_source_outdated(
-        lifecycle._part_list,
-        work_dir,
-        cache_dir=lifecycle.project_info.cache_dir,
-        ignore_outdated=lifecycle._ignore_outdated,
+    source_specs = source_specs_for_parts(
+        lifecycle._part_list, work_dir, lifecycle._ignore_outdated
     )
-    flat = [(name, files, dirs) for name, (files, dirs) in source_outdated.items()]
 
     return plan_actions(
         _snapshot_parts(lifecycle),
@@ -851,7 +847,7 @@ def _bridge_plan(
         part_names,
         None,
         str(work_dir),
-        flat,
+        source_specs,
         uuid.uuid4().hex,
     )
 

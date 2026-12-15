@@ -25,6 +25,7 @@ pub mod project_vars;
 mod register_submodules;
 pub mod scriptlets;
 pub mod sequencer;
+pub mod source_check;
 pub mod state_codec_py;
 pub mod state_manager;
 pub mod states;

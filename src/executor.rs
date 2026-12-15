@@ -19,6 +19,9 @@ use crate::lifecycle_error::{ExecutionError, PartsError};
 use crate::states::{MigrationContents, MigrationState, StepStateData};
 use crate::steps::Step;
 
+/// Migrated/cleaned files per partition: partition name to (files, directories).
+type PartitionFilesets = BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>;
+
 /// Remove a directory entry (file, symlink, or tree).
 /// Mirrors `part_handler._remove`.
 pub fn remove_entry(path: &Path) -> Result<(), ExecutionError> {
@@ -348,9 +351,7 @@ impl<'a> Executor<'a> {
         Ok(states)
     }
 
-    fn load_backstage_states(
-        &self,
-    ) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, ExecutionError> {
+    fn load_backstage_states(&self) -> Result<PartitionFilesets, ExecutionError> {
         let mut states = BTreeMap::new();
         for part in &self.parts {
             let path = self.dirs[&part.name].part_state_dir.join("stage");
@@ -1024,7 +1025,7 @@ impl<'a> Executor<'a> {
             return Ok(crate::execution_bridge::step_contents_from_py(&result)?);
         }
         let context = self.backend.enter_chroot_mount(&part.name)?;
-        let result = (|| self.backend.run_chroot_step(&context, &operation))();
+        let result = self.backend.run_chroot_step(&context, &operation);
         let exit_result = self.backend.exit_mount(&context);
         let result = result?;
         exit_result?;
@@ -1108,7 +1109,7 @@ impl<'a> Executor<'a> {
         &self,
         part: &PartExecutionData,
         dirs: &PartDirs,
-    ) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, ExecutionError> {
+    ) -> Result<PartitionFilesets, ExecutionError> {
         let fileset = part_fileset(part, "overlay")?;
         for (partition, layer_dir) in &dirs.part_layer_dirs {
             let (files, directories) = crate::filesets::migratable_filesets(
@@ -1470,7 +1471,7 @@ impl<'a> Executor<'a> {
         &self,
         part: &PartExecutionData,
         dirs: &PartDirs,
-    ) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, ExecutionError> {
+    ) -> Result<PartitionFilesets, ExecutionError> {
         let fileset = part_fileset(part, "stage")?;
         let mut migrated = BTreeMap::new();
         for (partition, install_dir) in &dirs.part_install_dirs {
@@ -1539,7 +1540,7 @@ impl<'a> Executor<'a> {
         &self,
         part: &PartExecutionData,
         dirs: &PartDirs,
-    ) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>, ExecutionError> {
+    ) -> Result<PartitionFilesets, ExecutionError> {
         let mut fileset = part_fileset(part, "prime")?;
         let wildcard = crate::filesets::normalize_entry("*", &part.default_partition, false, true);
         if fileset.entries() == [wildcard] || fileset.includes().is_empty() {

@@ -20,12 +20,11 @@ import os
 from pathlib import Path
 from typing import Any
 
-import pytest
 from craft_parts import ActionType, LifecycleManager, Step
+from craft_parts._rs.lifecycle import plan_actions as rs_plan_actions
 from craft_parts.infos import ProjectOptions
-from craft_parts.snapshot import compute_source_outdated
+from craft_parts.snapshot import source_specs_for_parts
 from craft_parts.sources import sources as source_registry
-from craft_parts.sources.errors import SourceUpdateUnsupported
 from craft_parts.state_manager import states
 from craft_parts.state_manager.state_manager import get_part_properties
 
@@ -55,117 +54,98 @@ def _write_pull_state(lifecycle: LifecycleManager) -> Path:
     return state_path
 
 
-def test_source_handler_receives_project_cache_dir(tmp_path: Path, mocker: Any) -> None:
-    lifecycle = _local_source_manager(tmp_path)
-    _write_pull_state(lifecycle)
-    handler_factory = mocker.patch(
-        "craft_parts.snapshot.get_source_handler", return_value=None
-    )
+def _capture_source_specs(
+    lifecycle: LifecycleManager, mocker: Any
+) -> dict[str, list[tuple[str, str, str | None, list[str]]]]:
+    """Run a plan and return the source specs handed to the Rust bridge."""
+    captured: dict[str, list[tuple[str, str, str | None, list[str]]]] = {}
 
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        captured["source_specs"] = args[10]
+        return rs_plan_actions(*args, **kwargs)
+
+    mocker.patch("craft_parts.snapshot.plan_actions", spy)
     lifecycle.plan(Step.PULL)
+    return captured
 
-    assert handler_factory.call_args.kwargs["cache_dir"] == (
-        lifecycle.project_info.cache_dir
+
+def test_source_specs_carry_ignore_outdated(tmp_path: Path, mocker: Any) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    lifecycle = LifecycleManager(
+        {"parts": {"p1": {"plugin": "nil", "source": str(source)}}},
+        application_name="test",
+        cache_dir=tmp_path / "cache",
+        work_dir=tmp_path,
+        ignore_outdated=["ignored/*"],
     )
+    _write_pull_state(lifecycle)
+
+    captured = _capture_source_specs(lifecycle, mocker)
+
+    assert captured["source_specs"] == [("p1", str(source), None, ["ignored/*"])]
 
 
-def test_source_handler_not_constructed_without_pull_state(
-    tmp_path: Path, mocker: Any
-) -> None:
-    lifecycle = _local_source_manager(tmp_path)
-    handler_factory = mocker.patch(
-        "craft_parts.snapshot.get_source_handler", return_value=None
-    )
-
-    actions = lifecycle.plan(Step.PULL)
-
-    assert [action.action_type for action in actions] == [ActionType.RUN]
-    handler_factory.assert_not_called()
-
-
-def test_ignore_outdated_patterns_reach_source_handler(
-    tmp_path: Path, mocker: Any
-) -> None:
+def test_source_specs_ignore_work_dir_tree(tmp_path: Path, mocker: Any) -> None:
     lifecycle = LifecycleManager(
         {"parts": {"p1": {"plugin": "nil", "source": str(tmp_path)}}},
         application_name="test",
         cache_dir=tmp_path / "cache",
         work_dir=tmp_path,
-        ignore_local_sources=["local/*"],
-        ignore_outdated=["ignored/*"],
     )
     _write_pull_state(lifecycle)
-    handler = mocker.Mock()
-    handler.check_if_outdated.return_value = False
-    handler_factory = mocker.patch(
-        "craft_parts.snapshot.get_source_handler", return_value=handler
+
+    captured = _capture_source_specs(lifecycle, mocker)
+
+    assert captured["source_specs"] == [
+        (
+            "p1",
+            str(tmp_path),
+            None,
+            ["parts", "stage", "prime", "overlay", "partitions"],
+        )
+    ]
+
+
+def test_ignore_outdated_patterns_skip_changed_sources(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "skipped.txt").write_text("content")
+    lifecycle = LifecycleManager(
+        {"parts": {"p1": {"plugin": "nil", "source": str(source)}}},
+        application_name="test",
+        cache_dir=tmp_path / "cache",
+        work_dir=tmp_path,
+        ignore_outdated=["skipped.txt"],
     )
-
-    lifecycle.plan(Step.PULL)
-
-    assert handler_factory.call_args.kwargs["ignore_patterns"] == ["local/*"]
-    handler.check_if_outdated.assert_called_once_with(
-        str(tmp_path / "parts" / "p1" / "state" / "pull"),
-        ignore_files=["ignored/*", "local/*"],
-    )
-
-
-def test_source_construction_errors_propagate(tmp_path: Path, mocker: Any) -> None:
-    lifecycle = _local_source_manager(tmp_path)
-    _write_pull_state(lifecycle)
-    mocker.patch(
-        "craft_parts.snapshot.get_source_handler",
-        side_effect=RuntimeError("invalid source configuration"),
-    )
-
-    with pytest.raises(RuntimeError, match="invalid source configuration"):
-        lifecycle.plan(Step.PULL)
-
-
-def test_source_check_errors_propagate(tmp_path: Path, mocker: Any) -> None:
-    lifecycle = _local_source_manager(tmp_path)
-    _write_pull_state(lifecycle)
-    handler = mocker.Mock()
-    handler.check_if_outdated.side_effect = OSError("source check failed")
-    mocker.patch("craft_parts.snapshot.get_source_handler", return_value=handler)
-
-    with pytest.raises(OSError, match="source check failed"):
-        lifecycle.plan(Step.PULL)
-
-
-def test_source_update_unsupported_is_suppressed(tmp_path: Path, mocker: Any) -> None:
-    lifecycle = _local_source_manager(tmp_path)
-    _write_pull_state(lifecycle)
-    handler = mocker.Mock()
-    handler.check_if_outdated.side_effect = SourceUpdateUnsupported("test")
-    mocker.patch("craft_parts.snapshot.get_source_handler", return_value=handler)
+    state_path = _write_pull_state(lifecycle)
+    new_mtime = state_path.stat().st_mtime_ns + 1_000_000
+    os.utime(source / "skipped.txt", ns=(new_mtime, new_mtime))
 
     actions = lifecycle.plan(Step.PULL)
 
-    assert [action.action_type for action in actions] == [ActionType.SKIP]
+    assert len(actions) == 1
+    assert actions[0].action_type == ActionType.SKIP
     assert actions[0].reason == "already ran"
-    handler.check_if_outdated.assert_called_once()
 
 
-def test_same_source_handler_instance_supplies_outdated_files(
-    tmp_path: Path, mocker: Any
-) -> None:
-    lifecycle = _local_source_manager(tmp_path)
-    _write_pull_state(lifecycle)
-    handler = mocker.Mock()
-    handler.check_if_outdated.return_value = True
-    handler.get_outdated_files.return_value = (["file.txt"], ["directory"])
-    mocker.patch("craft_parts.snapshot.get_source_handler", return_value=handler)
-
-    outdated = compute_source_outdated(
-        lifecycle._part_list, tmp_path, cache_dir=lifecycle.project_info.cache_dir
+def test_source_specs_for_parts_work_dir_inside_source(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    source.mkdir()
+    lifecycle = LifecycleManager(
+        {"parts": {"p1": {"plugin": "nil", "source": str(source)}}},
+        application_name="test",
+        cache_dir=tmp_path / "cache",
+        work_dir=source / "build",
     )
 
-    assert outdated == {"p1": (["file.txt"], ["directory"])}
-    handler.check_if_outdated.assert_called_once_with(
-        str(tmp_path / "parts" / "p1" / "state" / "pull")
+    specs = source_specs_for_parts(
+        lifecycle._part_list, source / "build", ["ignored/*"]
     )
-    handler.get_outdated_files.assert_called_once_with()
+
+    # The work dir sits inside the source tree: its first component is
+    # ignored, matching LocalSource.__init__.
+    assert specs == [("p1", str(source), None, ["ignored/*", "build"])]
 
 
 def test_changed_local_source_produces_update(tmp_path: Path) -> None:

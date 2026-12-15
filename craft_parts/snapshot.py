@@ -24,21 +24,18 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from craft_parts._rs.lifecycle import invalidate_session as _invalidate_session
 from craft_parts._rs.lifecycle import plan_actions
 from craft_parts.dirs import ProjectDirs
-from craft_parts.sources import get_source_handler
-from craft_parts.sources.errors import SourceUpdateUnsupported
 from craft_parts.state_manager.state_manager import get_part_properties
-from craft_parts.steps import Step
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
-    from craft_parts.executor.backend import LifecycleBackend
     from craft_parts.parts import Part
+    from craft_parts.steps import Step
 
 logger = logging.getLogger(__name__)
 
@@ -113,57 +110,52 @@ def build_part_snapshots(part_list: list[Part]) -> list[PartSnapshot]:
     return [PartSnapshot(part, part_list=part_list) for part in part_list]
 
 
-def compute_source_outdated(
-    part_list: list,
-    work_dir: Path,
-    *,
-    cache_dir: Path,
-    ignore_outdated: list[str] | None = None,
-    backend: LifecycleBackend | None = None,
-) -> dict[str, tuple[list[str], list[str]]]:
-    """Compute per-part source outdatedness (files, dirs) via source handlers.
-
-    Mirrors the check the Python StateManager does in check_if_outdated
-    for the PULL step: a part's source handler is asked if the pulled
-    sources changed relative to the state file; if so, its outdated
-    files/dirs lists are recorded.
-    """
-    out: dict[str, tuple[list[str], list[str]]] = {}
-    for part in part_list:
-        if not part.spec.source:
-            continue
-        state_file = work_dir / "parts" / part.name / "state" / Step.PULL.name.lower()
-        if not state_file.is_file():
-            continue
-        if backend is not None:
-            try:
-                if backend.source_check_if_outdated(
-                    part.name, state_file, ignore_files=ignore_outdated
-                ):
-                    out[part.name] = backend.source_get_outdated_files(part.name)
-            except SourceUpdateUnsupported:
-                continue
-            continue
-        handler = get_source_handler(
-            cache_dir=cache_dir,
-            part=part,
-            project_dirs=ProjectDirs(work_dir=work_dir),
-            ignore_patterns=ignore_outdated,
-        )
-        if handler is None:
-            continue
-        try:
-            if handler.check_if_outdated(str(state_file)):
-                files, dirs = handler.get_outdated_files()
-                out[part.name] = (list(files), list(dirs))
-        except SourceUpdateUnsupported:
-            continue
-    return out
-
-
 def invalidate_session(session_id: str) -> None:
     """Invalidate the cached planner session for one lifecycle manager."""
     _invalidate_session(session_id)
+
+
+def source_specs_for_parts(
+    part_list: list[Part],
+    work_dir: Path,
+    ignore_outdated: list[str] | None = None,
+) -> list[tuple[str, str, str | None, list[str]]]:
+    """Build the raw source specs the Rust outdatedness walk consumes.
+
+    Each spec is ``(part name, source string, source type, ignore
+    patterns)``. The ignore patterns mirror the ones
+    ``LocalSource.__init__`` derives from the layout: when the work dir is
+    the source dir (or inside it), its top-level parts/stage/prime/overlay
+    directories must never register as changed sources.
+    """
+    dirs = ProjectDirs(work_dir=work_dir)
+    work_dir_abs = work_dir.resolve()
+    source_specs: list[tuple[str, str, str | None, list[str]]] = []
+    for part in part_list:
+        source = part.spec.source or ""
+        ignore_patterns = list(ignore_outdated or [])
+        if source:
+            source_abspath = Path(source).absolute()
+            if work_dir_abs == source_abspath:
+                ignore_patterns.extend(
+                    directory.name
+                    for directory in (
+                        dirs.parts_dir,
+                        dirs.stage_dir,
+                        dirs.prime_dir,
+                        dirs.overlay_dir,
+                        dirs.partition_dir,
+                    )
+                )
+            else:
+                with suppress(ValueError):
+                    rel_work_dir = work_dir_abs.relative_to(source_abspath)
+                    # Deep workdirs are cut at the first component.
+                    ignore_patterns.append(rel_work_dir.parts[0])
+        source_specs.append(
+            (part.name, source, part.spec.source_type or None, ignore_patterns)
+        )
+    return source_specs
 
 
 # Too many parameters mirrors the Rust engine's planning inputs.
@@ -178,24 +170,16 @@ def plan_with_rust(  # noqa: PLR0913
     overlay_enabled: bool,
     base_layer_hash: bytes | None,
     work_dir: Path,
-    cache_dir: Path,
     ignore_outdated: list[str] | None = None,
     session_id: str = "",
-    backend: LifecycleBackend | None = None,
 ) -> list:
     """Plan via the Rust engine; returns Python Action objects."""
     base_hash_arg = list(base_layer_hash) if base_layer_hash is not None else None
     part_snapshots = build_part_snapshots(part_list)
-    source_outdated = compute_source_outdated(
-        part_list,
-        work_dir,
-        cache_dir=cache_dir,
-        ignore_outdated=ignore_outdated,
-        backend=backend,
-    )
-    source_outdated_flat = [
-        (name, files, dirs) for name, (files, dirs) in source_outdated.items()
-    ]
+    # Source outdatedness and state files are collected Rust-side from
+    # work_dir; Python supplies the work_dir path and the raw source
+    # specs for the outdatedness walk.
+    source_specs = source_specs_for_parts(part_list, work_dir, ignore_outdated)
 
     return plan_actions(
         part_snapshots,
@@ -210,6 +194,6 @@ def plan_with_rust(  # noqa: PLR0913
         part_names,
         base_hash_arg,
         str(work_dir),
-        source_outdated_flat,
+        source_specs,
         session_id,
     )

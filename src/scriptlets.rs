@@ -319,6 +319,7 @@ pub struct ScriptletOutput {
 /// exits. Mirrors the Python select() pump: one connection at a time,
 /// one request per connection, replies OK/ERR per the protocol, while
 /// forwarding and capturing the child's output streams.
+#[allow(clippy::too_many_arguments)]
 pub fn start_craftctl_server(
     socket_path: &std::path::Path,
     part_name: &str,
