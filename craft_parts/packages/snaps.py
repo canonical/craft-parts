@@ -48,7 +48,8 @@ _SNAPD_READY_POLL_INTERVAL = 0.5
 logger = logging.getLogger(__name__)
 
 
-def _normalize_channel(channel: str) -> str:
+def normalize_channel(channel: str) -> str:
+    """Prefix a bare risk channel with the ``latest`` track."""
     if not channel:
         return ""
 
@@ -108,7 +109,7 @@ class SnapPackage:
         """Lifecycle handler for a snap of the format <snap-name>@<channel> or <snap-name>/<channel>."""
         self.name, self.channel = _get_parsed_snap(snap)
         self._original_channel = self.channel
-        self.channel = _normalize_channel(self.channel)
+        self.channel = normalize_channel(self.channel)
 
         # This store information from a local request
         self._local_snap_info: dict[str, Any] | None = None
@@ -198,7 +199,7 @@ class SnapPackage:
         if self.installed:
             local_snap_info = self.get_local_snap_info()
             if local_snap_info:
-                current_channel = _normalize_channel(
+                current_channel = normalize_channel(
                     local_snap_info.get("tracking-channel")
                     or local_snap_info.get("channel", "")
                 )
@@ -220,7 +221,7 @@ class SnapPackage:
             return ""
 
         default_channel = cast(str, snap_store_info.get("channel", ""))
-        return _normalize_channel(default_channel)
+        return normalize_channel(default_channel)
 
     def _get_default_store_track(self) -> str:
         """Return the default track from the store information."""
@@ -429,7 +430,7 @@ def install_snaps(
                 and snap_pkg.has_assertions()  # Keep locally installed snaps
                 and (
                     target_channel := snap_pkg.get_effective_channel()
-                    or _normalize_channel(snap_pkg_channel)
+                    or normalize_channel(snap_pkg_channel)
                 )
                 and snap_pkg.get_current_channel() != target_channel
             ):
