@@ -17,6 +17,7 @@
 """Implement the git source handler."""
 
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -201,6 +202,19 @@ class GitSource(SourceHandler):
         **kwargs: Any,
     ) -> None:
         super().__init__(source, part_src_dir, **kwargs)
+
+    @classmethod
+    @override
+    def _run(cls, command: list[str], **kwargs: Any) -> None:
+        # Git asks for a username and password on the terminal when an HTTPS
+        # remote needs credentials, for example when the repository doesn't
+        # exist or is private. Nothing answers that prompt during a pull, so
+        # git would wait forever; with terminal prompts disabled it fails
+        # instead. Credential helpers still work, and a GIT_TERMINAL_PROMPT
+        # set by the user is kept.
+        env = dict(kwargs.pop("env", None) or os.environ)
+        env.setdefault("GIT_TERMINAL_PROMPT", "0")
+        super()._run(command, env=env, **kwargs)
 
     def _expand_commit(self, commit: str) -> str:
         """Expand a commit hash to full length."""

@@ -47,6 +47,12 @@ New features:
   leads out of the project directory, as these may not exist in a managed
   build environment.
 
+Bug fixes:
+
+- Pulling a Git source no longer waits forever for a username and password when
+  an HTTPS remote asks for credentials, such as a repository that doesn't exist
+  or is private. Git now fails with an error instead of prompting.
+
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 
 
