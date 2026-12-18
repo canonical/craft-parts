@@ -349,6 +349,45 @@ class TestPartSourceLocation:
 
         assert caplog.records == []
 
+    @pytest.mark.parametrize("git_entry", ["dir", "file"])
+    @pytest.mark.parametrize("source", ["..", "../..", "../../libs/common"])
+    def test_source_inside_git_repository(
+        self, source, git_entry, partitions, caplog, monkeypatch, tmp_path
+    ):
+        """Sources elsewhere in the project's git repository, as in a monorepo."""
+        project_dir = tmp_path / "repo" / "apps" / "foo"
+        project_dir.mkdir(parents=True)
+        git_path = tmp_path / "repo" / ".git"
+        if git_entry == "dir":
+            git_path.mkdir()
+        else:
+            # worktrees and submodules have a .git file
+            git_path.write_text("gitdir: /elsewhere/.git/worktrees/repo\n")
+        monkeypatch.chdir(project_dir)
+        caplog.set_level(logging.WARNING, logger="craft_parts")
+
+        Part("foo", {"plugin": "nil", "source": source}, partitions=partitions)
+
+        assert caplog.records == []
+
+    def test_source_outside_git_repository(
+        self, partitions, caplog, monkeypatch, tmp_path
+    ):
+        """A source that leaves the project's git repository still warns."""
+        project_dir = tmp_path / "repo" / "foo"
+        project_dir.mkdir(parents=True)
+        (tmp_path / "repo" / ".git").mkdir()
+        monkeypatch.chdir(project_dir)
+        caplog.set_level(logging.WARNING, logger="craft_parts")
+
+        Part("foo", {"plugin": "nil", "source": "../../other"}, partitions=partitions)
+
+        expected = (
+            "Source '../../other' for part 'foo' is outside the project directory "
+            "and may not exist when building in a managed environment."
+        )
+        assert [r.getMessage() for r in caplog.records] == [expected]
+
     @pytest.mark.parametrize(
         ("prefix", "source", "warns"),
         [

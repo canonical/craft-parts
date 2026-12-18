@@ -852,6 +852,15 @@ def _get_missing_partition_inner_path_error(
     return f"    no path specified after partition in {filepath!r}"
 
 
+def _get_git_root(path: Path) -> Path | None:
+    """Return the root of the git repository that contains ``path``, if any."""
+    for directory in (path, *path.parents):
+        # .git is a file in worktrees and submodules
+        if (directory / ".git").exists():
+            return directory
+    return None
+
+
 # pylint: disable=too-many-public-methods
 
 
@@ -945,6 +954,11 @@ class Part:
         # data files shipped with the application, such as snapcraft's extension
         # sources, are also available in a managed environment
         if normalized.is_relative_to(Path(sys.prefix, "share")):
+            return
+        # monorepos point at other directories of the project's git repository, such
+        # as `source: ../..`, and the whole repository is used for managed builds
+        repo_root = _get_git_root(project_dir)
+        if repo_root and normalized.is_relative_to(repo_root):
             return
 
         logger.warning(
