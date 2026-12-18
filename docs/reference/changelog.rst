@@ -45,7 +45,8 @@ New features:
 
 - Warn when a part's ``source`` is an absolute path or a relative path that
   leads out of the project directory, as these may not exist in a managed
-  build environment.
+  build environment. Sources elsewhere in the git repository that contains the
+  project, as in a monorepo, don't get the warning.
 
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 
