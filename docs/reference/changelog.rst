@@ -50,9 +50,9 @@ New features:
 Bug fixes:
 
 - Track staged and primed files in step state when using ``craftctl default``
-  in ``override-stage`` or ``override-prime``. This ensures downstream fixups
-  that rely on tracked files (such as Snapcraft's patchelf and Rockcraft's
-  Python fixups) apply to override parts as expected.
+  in ``override-stage`` or ``override-prime``. This ensures that downstream
+  processing of tracked files (such as ELF patching in Snapcraft and Python
+  path handling in Rockcraft) also applies to override parts.
 
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 
