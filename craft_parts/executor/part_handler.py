@@ -464,6 +464,9 @@ class PartHandler:
         :return: The build step state.
         """
         if not update:
+            # A build that failed leaves no state behind, so the next build is a
+            # fresh run rather than a rerun and the step is not cleaned first.
+            # Start from empty install dirs so files from that run don't clash.
             self._clean_build_outputs()
 
         self._make_dirs()

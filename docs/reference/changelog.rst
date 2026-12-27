@@ -28,6 +28,8 @@ Bug fixes:
 
 - The stage collision check now runs once per stage phase instead of once for
   every part's stage action.
+- Running the build step again after a failed build no longer fails because of
+  files the failed build left in the part's install directory.
 
 For a complete list of commits, check out the `2.38.5`_ release on GitHub.
 
