@@ -161,6 +161,7 @@ def test_uv_plugin_no_system_interpreter(
         ctx.execute(actions)
 
     assert b"No suitable Python interpreter found" in cast(bytes, exc.value.stderr)
+    assert b"Add python3-venv to stage-packages" in cast(bytes, exc.value.stderr)
 
 
 def test_uv_plugin_remove_symlinks(new_dir, partitions, uv_parts_simple):
