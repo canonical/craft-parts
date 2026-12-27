@@ -43,6 +43,11 @@ New features:
   version, as names in parentheses are reserved for partitions. The ``(build)``
   and ``(overlay)`` prefixes in the ``organize`` key aren't affected.
 
+Bug fixes:
+
+- Fix a crash when priming overlay files inside a directory that another part
+  staged but didn't prime. The missing parent directories are now created in
+  the prime directory.
 - Warn when a part's ``source`` is an absolute path or a relative path that
   leads out of the project directory, as these may not exist in a managed
   build environment.
